@@ -328,7 +328,7 @@ register_kernel(
         op="gemm.quack_swiglu_gemm_sm100",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.quack_swiglu_gemm:quack_swiglu_gemm_sm100",
-        capabilities=_SM10X,
+        capabilities=_SM10X | _SM90,
     )
 )
 register_kernel(
@@ -451,7 +451,7 @@ def dual_gemm_swiglu_quack_sm100(
     x: torch.Tensor,
     gate_up_weight: torch.Tensor,
 ) -> torch.Tensor:
-    """SM100 BF16 gate/up projection with SwiGLU in the GEMM epilogue (QuACK)."""
+    """SM100/SM90 BF16 gate/up projection with SwiGLU in the GEMM epilogue (QuACK)."""
     return get_kernel("gemm.quack_swiglu_gemm_sm100", KernelBackend.CUTE_DSL)(
         x, gate_up_weight
     )

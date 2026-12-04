@@ -38,7 +38,7 @@ class DualGemm:
             if self._use_quack_swiglu_gemm(gate_up_proj)
             else self._select_mode(gate_up_proj, hidden_size)
         )
-        # SM100: quack takes prefill-sized batches only; smaller ones keep self.mode.
+        # SM100/SM90: quack takes prefill-sized batches only; smaller ones keep self.mode.
         self.quack_sm100_min_tokens: Optional[int] = (
             envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.get()
             if self._use_quack_swiglu_gemm(gate_up_proj, sm100=True)
@@ -57,7 +57,11 @@ class DualGemm:
         return (
             isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
             and envs.SGLANG_USE_QUACK_SWIGLU_GEMM.get()
-            and (current_arch().is_sm(10) if sm100 else current_arch().is_sm(12, 0))
+            and (
+                (current_arch().is_sm(10) or current_arch().is_sm(9, 0))
+                if sm100
+                else current_arch().is_sm(12, 0)
+            )
             and (not sm100 or gate_up_proj.params_dtype == torch.bfloat16)
             # Batch invariance overrides aten::mm, which the fused GEMM never calls.
             and not get_exec().deterministic.enable_deterministic_inference
