@@ -43,8 +43,9 @@ FP8_MAX = 448.0
 # (M, N, K), N and K multiples of the (128, 128) weight block.
 FP8_BLOCK_SHAPES = [
     (64, 512, 512),
-    (5, 384, 896),
+    (5, 384, 896),  # K % 256 != 0: flashinfer_trtllm runs CUTLASS
     (128, 1024, 1024),
+    (1025, 1024, 1024),  # m * n > 2^20 and M % 4 != 0: padded CUTLASS
 ]
 
 # (M, N, K); K must be a multiple of 256 (flashinfer trtllm mxfp8 requirement).
