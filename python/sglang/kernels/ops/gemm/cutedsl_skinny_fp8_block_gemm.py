@@ -63,6 +63,24 @@ _PLANS: dict[tuple[int, int], dict[tuple[int, int], dict[int, C]]] = {
             2: C(2, 128, 2, 2048),  # 2.25x
             4: C(4, 128, 2, 2048),  # 1.98x
         },
+        # Qwen3-32B TP1 and TP2 shapes: only 1-2 tokens win at this width.
+        (5120, 8192): {
+            1: C(1, 128, 2, 8192),  # 1.43x
+        },
+        (5120, 25600): {
+            1: C(1, 64, 2, 25600),  # 1.29x
+        },
+        (5120, 5120): {
+            1: C(1, 64, 2, 5120),  # 1.43x
+            2: C(2, 64, 2, 5120),  # 1.16x
+        },
+        (5120, 4096): {
+            1: C(1, 128, 2, 4096),  # 1.39x
+            2: C(2, 128, 4, 4096),  # 1.18x
+        },
+        (5120, 12800): {
+            1: C(1, 32, 1, 12800),  # 1.32x
+        },
     },
     # B300 (SM103), same shapes. Comment: speedup over the default DeepGEMM
     # linear, BF16 activation quant included (CUDA graph, cold L2).
