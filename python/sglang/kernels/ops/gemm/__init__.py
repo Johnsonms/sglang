@@ -714,6 +714,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.skinny_fp8_block_gemm",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.cutedsl_skinny_fp8_block_gemm:skinny_fp8_block_gemm",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.w8a8_mxfp8_matmul_deepgemm",
         backend=KernelBackend.DEEPGEMM,
         target="sglang.kernels.ops.gemm.fp8_kernel:w8a8_mxfp8_matmul_deepgemm",

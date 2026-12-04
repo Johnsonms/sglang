@@ -268,6 +268,50 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
                         out = linear(x, weight[:n], [128, 128], weight_scale)
                         torch.testing.assert_close(out, ref[:, :n], rtol=0, atol=0)
 
+    @unittest.skipUnless(
+        torch.cuda.get_device_capability() == (10, 0),
+        "the skinny block-FP8 plan is measured on SM100 only",
+    )
+    def test_deep_gemm_skinny_decode(self):
+        """Planned decode sizes run the skinny GEMM on DeepGEMM's weights."""
+        from sglang.kernels.ops.gemm import cutedsl_skinny_fp8_block_gemm as skinny
+
+        torch.manual_seed(7)
+        n, k = 2048, 4096
+        with mock.patch.object(
+            fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend("deep_gemm")
+        ):
+            layer, _ = self._build_layer(n, k)
+            layer.quant_method.process_weights_after_loading(layer)
+            # The skinny GEMM reads DeepGEMM's requantized (UE8M0) weight as is.
+            scales = skinny.block_scales_from_deepgemm_ue8m0(
+                layer.weight, layer.weight_scale_inv
+            )
+            w_requant = (
+                layer.weight.float().view(n // 128, 128, k // 128, 128)
+                * scales[:, None, :, None]
+            ).view(n, k)
+            for m in (1, 2, 4, 8):
+                with (
+                    self.subTest(m=m),
+                    mock.patch.object(
+                        skinny,
+                        "skinny_fp8_block_gemm",
+                        wraps=skinny.skinny_fp8_block_gemm,
+                    ) as spy,
+                ):
+                    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / 10
+                    out, _ = layer(x)
+                    self.assertEqual(spy.called, m <= 4)
+                    if m > 4:
+                        continue
+                    q, x_scale = sglang_per_token_group_quant_fp8(
+                        x, 128, column_major_scales=True
+                    )
+                    ref = (q.float() * x_scale.repeat_interleave(128, 1)) @ w_requant.T
+                    # FP32 accumulation, one BF16 rounding of the output.
+                    torch.testing.assert_close(out.float(), ref, rtol=2**-7, atol=1e-2)
+
     def test_flashinfer_trtllm(self):
         self._run("flashinfer_trtllm")
 

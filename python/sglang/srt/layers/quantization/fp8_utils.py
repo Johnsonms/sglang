@@ -1935,6 +1935,42 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
     )
 
 
+def _maybe_skinny_fp8_block_gemm(
+    *, input_2d, weight, weight_scale, input_scale, bias, block_size
+) -> Optional[torch.Tensor]:
+    """Decode-sized calls listed in the skinny plan run the CuTe DSL skinny GEMM
+    on DeepGEMM's requantized weight (its UE8M0 scales, read as FP32)."""
+    if (
+        input_scale is not None
+        or bias is not None
+        or list(block_size) != [128, 128]
+        or input_2d.dtype != torch.bfloat16
+        or weight_scale.dtype != torch.int32
+    ):
+        return None
+    from sglang.kernels.ops.gemm.cutedsl_skinny_fp8_block_gemm import (
+        block_scales_from_deepgemm_ue8m0,
+        get_skinny_fp8_block_gemm_config,
+        skinny_fp8_block_gemm,
+    )
+
+    config = get_skinny_fp8_block_gemm_config(
+        input_2d.shape[0], weight.shape[0], weight.shape[1]
+    )
+    if config is None:
+        return None
+    q_input, x_scale = sglang_per_token_group_quant_fp8(
+        input_2d, block_size[1], column_major_scales=True
+    )
+    return skinny_fp8_block_gemm(
+        q_input,
+        x_scale,
+        weight,
+        block_scales_from_deepgemm_ue8m0(weight, weight_scale),
+        config,
+    )
+
+
 def deepgemm_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1962,6 +1998,17 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
 
     def _finish(result: torch.Tensor) -> torch.Tensor:
         return result if output is None else output.copy_(result)
+
+    skinny = _maybe_skinny_fp8_block_gemm(
+        input_2d=input_2d,
+        weight=weight,
+        weight_scale=weight_scale,
+        input_scale=input_scale,
+        bias=bias,
+        block_size=block_size,
+    )
+    if skinny is not None:
+        return _finish(skinny.view(*input.shape[:-1], weight.shape[0]))
 
     if (
         input_scale is not None
