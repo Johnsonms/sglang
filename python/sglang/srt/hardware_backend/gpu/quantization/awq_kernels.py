@@ -190,7 +190,7 @@ class AWQMarlinLinearKernel:
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        qw = getattr(layer, "quack_w4", None)
+        qw = layer.quack_w4
         if (
             qw is not None
             and x.dtype == torch.bfloat16
