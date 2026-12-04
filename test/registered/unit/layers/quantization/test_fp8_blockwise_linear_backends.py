@@ -269,8 +269,8 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
                         torch.testing.assert_close(out, ref[:, :n], rtol=0, atol=0)
 
     @unittest.skipUnless(
-        torch.cuda.get_device_capability() == (10, 0),
-        "the skinny block-FP8 plan is measured on SM100 only",
+        torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+        "the skinny block-FP8 plans are measured on SM100 and SM103 only",
     )
     def test_deep_gemm_skinny_decode(self):
         """Planned decode sizes run the skinny GEMM on DeepGEMM's weights."""

@@ -44,6 +44,25 @@ _PLANS: dict[tuple[int, int], dict[tuple[int, int], dict[int, C]]] = {
             4: C(4, 32, 2, 512),  # 1.21x
         },
     },
+    # B300 (SM103), same shapes. Comment: speedup over the default DeepGEMM
+    # linear, BF16 activation quant included (CUDA graph, cold L2).
+    (10, 3): {
+        (2048, 4096): {
+            1: C(1, 64, 4, 4096),  # 2.21x
+            2: C(2, 128, 2, 4096),  # 1.87x
+            4: C(4, 64, 4, 4096),  # 1.40x
+        },
+        (1024, 2048): {
+            1: C(1, 128, 4, 2048),  # 2.36x
+            2: C(2, 128, 2, 2048),  # 2.17x
+            4: C(4, 128, 2, 2048),  # 1.79x
+        },
+        (2048, 512): {
+            1: C(1, 32, 4, 512),  # 1.74x
+            2: C(2, 32, 4, 512),  # 1.73x
+            4: C(4, 32, 4, 512),  # 1.57x
+        },
+    },
 }
 
 _compiled: dict[C, Any] = {}
