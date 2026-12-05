@@ -100,18 +100,6 @@ class AWQLinearKernel:
         return out.reshape(out_shape)
 
 
-_AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
-
-
-def _awq_unpack(packed: torch.Tensor) -> torch.Tensor:
-    """(R, C) int32, AWQ nibble order -> (R, 8C) uint8 values in column order."""
-    shifts = torch.arange(0, 32, 4, device=packed.device, dtype=torch.int32)
-    nib = (packed.unsqueeze(-1) >> shifts) & 0xF
-    out = torch.empty_like(nib)
-    out[..., list(_AWQ_ORDER)] = nib  # nibble i holds column _AWQ_ORDER[i]
-    return out.reshape(packed.shape[0], -1).to(torch.uint8)
-
-
 def _quack_w4a16_wanted(layer, quant_config) -> bool:
     from sglang.kernels.arch import current_arch
     from sglang.srt.environ import envs
@@ -126,16 +114,25 @@ def _quack_w4a16_wanted(layer, quant_config) -> bool:
     )
 
 
-def _quack_w4a16_prepare(qweight, qzeros, scales):
-    """AWQ (K, N/8) qweight, (G, N/8) qzeros, (G, N) scales -> QuACK int4awq blobs."""
-    from quack.gemm_w4 import prepare_w4_weight
+def _quack_w4a16_load(layer: torch.nn.Module) -> None:
+    """Replace the AWQ tensors of one layer by quack int4awq weights; no Marlin copy is built."""
+    from sglang.kernels.ops.quantization.awq_quack_repack import awq_to_quack_w4a16
+    from sglang.srt.runtime_context import get_exec
 
-    q_nk = _awq_unpack(qweight).t()
-    packed = (q_nk[:, 0::2] | (q_nk[:, 1::2] << 4)).contiguous()
-    zeros = _awq_unpack(qzeros).t().contiguous()
-    return prepare_w4_weight(
-        packed, (scales.t().contiguous().to(torch.bfloat16), zeros), wformat="int4awq"
+    device = layer.qweight.device
+    blob, sf = awq_to_quack_w4a16(
+        layer.qweight.data, layer.qzeros.data, layer.scales.data
     )
+    # quack's weights are 1.083x the AWQ tensors, so they never fit the holes the AWQ
+    # tensors leave; staging through the host frees both before the final allocation.
+    blob, sf = blob.cpu(), sf.cpu()
+    del layer.qweight, layer.qzeros, layer.scales
+    torch.cuda.empty_cache()
+    layer.quack_w4_blob = torch.nn.Parameter(blob.to(device), requires_grad=False)
+    layer.quack_w4_sf = torch.nn.Parameter(sf.to(device), requires_grad=False)
+    # quack 0.6.5 shares one split-k semaphore per shape across callers: safe for the
+    # serial replays of one stream, not for two micro-batches in flight together.
+    layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
 
 
 class AWQMarlinLinearKernel:
@@ -148,14 +145,12 @@ class AWQMarlinLinearKernel:
         layer.qzeros = torch.nn.Parameter(layer.qzeros.data, requires_grad=False)
         layer.scales = torch.nn.Parameter(layer.scales.data, requires_grad=False)
 
+        layer.quack_w4 = _quack_w4a16_wanted(layer, self.quant_config)
+        if layer.quack_w4:
+            _quack_w4a16_load(layer)
+            return
+
         layer.workspace = marlin_make_workspace(device)
-
-        layer.quack_w4 = None
-        if _quack_w4a16_wanted(layer, self.quant_config):
-            from sglang.srt.environ import envs
-
-            layer.quack_w4 = _quack_w4a16_prepare(layer.qweight, layer.qzeros, layer.scales)
-            layer.quack_w4_min_tokens = envs.SGLANG_QUACK_W4A16_MIN_TOKENS.get()
 
         marlin_qweight = awq_marlin_repack(
             layer.qweight,
@@ -190,19 +185,17 @@ class AWQMarlinLinearKernel:
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        qw = layer.quack_w4
-        if (
-            qw is not None
-            and x.dtype == torch.bfloat16
-            and x.numel() // x.shape[-1] >= layer.quack_w4_min_tokens
-            and not torch.compiler.is_compiling()
-        ):
-            from quack.gemm_w4 import gemm_w4a16
+        if layer.quack_w4:
+            from sglang.kernels.ops.gemm import quack_w4a16_awq
 
             n = layer.output_size_per_partition
-            x2 = x.reshape(-1, x.shape[-1]).contiguous()
-            # split_k=1: prefill sizes fill the machine; avoids the cached split-k workspace
-            out = gemm_w4a16(x2, qw[0], qw[1], wformat="int4awq", split_k=1)[:, :n]
+            out = quack_w4a16_awq(
+                x.reshape(-1, x.shape[-1]).contiguous(),
+                layer.quack_w4_blob,
+                layer.quack_w4_sf,
+                n,
+                layer.quack_w4_split_k_ok,
+            )
             if bias is not None:
                 out = out + bias
             return out.reshape(*x.shape[:-1], n)

@@ -333,6 +333,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.quack_w4a16_awq",
+        backend=KernelBackend.CUTE_DSL,
+        target="sglang.kernels.ops.gemm.quack_w4a16:quack_w4a16_awq",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.dual_gemm_swiglu_fp8",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.cutedsl_dual_gemm:dual_gemm_swiglu_fp8",
@@ -454,6 +462,19 @@ def dual_gemm_swiglu_quack_sm100(
     """SM100/SM90 BF16 gate/up projection with SwiGLU in the GEMM epilogue (QuACK)."""
     return get_kernel("gemm.quack_swiglu_gemm_sm100", KernelBackend.CUTE_DSL)(
         x, gate_up_weight
+    )
+
+
+def quack_w4a16_awq(
+    x: torch.Tensor,
+    blob: torch.Tensor,
+    sf: torch.Tensor,
+    n: int,
+    split_k_ok: bool = True,
+) -> torch.Tensor:
+    """SM90 AWQ int4 linear on quack int4awq weights (see ``quantization.awq_to_quack_w4a16``)."""
+    return get_kernel("gemm.quack_w4a16_awq", KernelBackend.CUTE_DSL)(
+        x, blob, sf, n, split_k_ok
     )
 
 

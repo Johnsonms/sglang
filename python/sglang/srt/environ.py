@@ -1847,10 +1847,9 @@ class Envs:
     # default config loses to the decode dual GEMM / cuBLAS / CuTe DSL GEMM, and
     # E2E TTFT was neutral at 512-1024 tokens (Qwen3-8B, B200).
     SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS = EnvInt(2048)
-    # SM90: AWQ int4 linears run QuACK gemm_w4a16 for batches of at least
-    # SGLANG_QUACK_W4A16_MIN_TOKENS tokens (Marlin below). Needs a bf16 model (--dtype bfloat16).
+    # SM90: AWQ int4 linears (4-bit, zero points, group 128) keep only quack int4awq weights
+    # and run quack gemm_w4a16 at every batch size. Needs a bf16 model (--dtype bfloat16).
     SGLANG_USE_QUACK_W4A16 = EnvBool(False)
-    SGLANG_QUACK_W4A16_MIN_TOKENS = EnvInt(64)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 

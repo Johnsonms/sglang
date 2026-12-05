@@ -1,7 +1,7 @@
-"""SM90: SGLANG_USE_QUACK_W4A16 runs AWQ int4 linears through QuACK gemm_w4a16 at/above the token gate, Marlin below."""
+"""SM90: SGLANG_USE_QUACK_W4A16 keeps only quack int4awq weights for AWQ int4 linears and serves every M."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -10,7 +10,7 @@ from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 _ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 _GROUP = 128
@@ -24,6 +24,12 @@ def _awq_pack(q: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _exec(two_batch_overlap: bool) -> MagicMock:
+    ctx = MagicMock()
+    ctx.overlap.enable_two_batch_overlap = two_batch_overlap
+    return ctx
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestAwqQuackW4A16Sm90(CustomTestCase):
     @classmethod
@@ -31,7 +37,7 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         if not current_arch().is_sm(9, 0):
             raise unittest.SkipTest("NVIDIA SM90 required")
 
-    def _layer(self, n, k, gen, enabled=True):
+    def _layer(self, n, k, gen, enabled=True, two_batch_overlap=False):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             AWQMarlinLinearKernel,
         )
@@ -47,43 +53,77 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         )
         q = torch.randint(0, 16, (k, n), device="cuda", generator=gen)
         z = torch.randint(0, 16, (k // _GROUP, n), device="cuda", generator=gen)
-        s = (torch.rand(k // _GROUP, n, device="cuda", generator=gen) * 0.02 + 0.005).bfloat16()
+        s = (
+            torch.rand(k // _GROUP, n, device="cuda", generator=gen) * 0.02 + 0.005
+        ).bfloat16()
         layer = torch.nn.Module()
         layer.qweight = torch.nn.Parameter(_awq_pack(q), requires_grad=False)
         layer.qzeros = torch.nn.Parameter(_awq_pack(z), requires_grad=False)
         layer.scales = torch.nn.Parameter(s, requires_grad=False)
         layer.input_size_per_partition, layer.output_size_per_partition = k, n
         layer.num_groups = k // _GROUP
+        awq_bytes = (
+            sum(t.numel() * t.element_size() for t in (layer.qweight, layer.qzeros))
+            + s.numel()
+        )
         kernel = AWQMarlinLinearKernel(cfg)
         with (
             envs.SGLANG_USE_QUACK_W4A16.override(enabled),
-            envs.SGLANG_QUACK_W4A16_MIN_TOKENS.override(64),
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=_exec(two_batch_overlap),
+            ),
         ):
             kernel.process_weights_after_loading(layer)
-        w = (q - z.repeat_interleave(_GROUP, 0)).float() * s.float().repeat_interleave(_GROUP, 0)
-        return kernel, layer, w
+        w = (q - z.repeat_interleave(_GROUP, 0)).float() * s.float().repeat_interleave(
+            _GROUP, 0
+        )
+        return kernel, layer, w, awq_bytes
 
-    def test_gate_and_parity(self):
+    def _check_parity(self, kernel, layer, w, n, k, gen, ms):
+        for m in ms:
+            x = (
+                torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+                * 0.5
+            )
+            out = kernel.apply(layer, x)
+            self.assertEqual(out.shape, (m, n))
+            if m == 0:
+                continue
+            ref = x.float() @ w
+            err = ((out.float() - ref).abs().max() / ref.abs().max()).item()
+            self.assertLess(err, 1e-2, f"N={n} K={k} M={m}")
+
+    def test_one_copy_parity_every_m(self):
         gen = torch.Generator(device="cuda").manual_seed(0)
+        # (4096, 12288): K spans several repack chunks; split-k > 1 at decode sizes.
         for n, k in ((6144, 4096), (4096, 12288)):
-            kernel, layer, w = self._layer(n, k, gen)
-            self.assertIsNotNone(layer.quack_w4)
-            for m in (1, 63, 64, 300, 2048):
-                x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.5
-                ref = x.float() @ w
-                with patch(
-                    "quack.gemm_w4.gemm_w4a16",
-                    side_effect=AssertionError("QuACK used below the gate"),
-                ) if m < 64 else torch.no_grad():
-                    out = kernel.apply(layer, x)
-                self.assertEqual(out.shape, (m, n))
-                err = ((out.float() - ref).abs().max() / ref.abs().max()).item()
-                self.assertLess(err, 1e-2, f"N={n} K={k} M={m}")
+            kernel, layer, w, awq_bytes = self._layer(n, k, gen)
+            self.assertTrue(layer.quack_w4)
+            for name in ("qweight", "qzeros", "scales", "workspace"):
+                self.assertFalse(
+                    hasattr(layer, name), name
+                )  # no AWQ / Marlin copy left
+            quack_bytes = sum(
+                t.numel() * t.element_size()
+                for t in (layer.quack_w4_blob, layer.quack_w4_sf)
+            )
+            self.assertLess(quack_bytes, 1.1 * awq_bytes)
+            self._check_parity(
+                kernel, layer, w, n, k, gen, (0, 1, 3, 16, 33, 64, 100, 256, 300, 2048)
+            )
+
+    def test_split_k_off_under_two_batch_overlap(self):
+        gen = torch.Generator(device="cuda").manual_seed(2)
+        kernel, layer, w, _ = self._layer(4096, 12288, gen, two_batch_overlap=True)
+        self.assertFalse(layer.quack_w4_split_k_ok)
+        self._check_parity(kernel, layer, w, 4096, 12288, gen, (1, 8, 64))
 
     def test_off_by_default(self):
         gen = torch.Generator(device="cuda").manual_seed(1)
-        _, layer, _ = self._layer(4096, 4096, gen, enabled=False)
-        self.assertIsNone(layer.quack_w4)
+        _, layer, _, _ = self._layer(4096, 4096, gen, enabled=False)
+        self.assertFalse(layer.quack_w4)
+        self.assertTrue(hasattr(layer, "workspace"))
 
 
 if __name__ == "__main__":
