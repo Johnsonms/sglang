@@ -1,7 +1,7 @@
 """AWQ int4 checkpoint tensors -> quack ``gemm_w4a16`` int4awq weights (format conversion).
 
-quack's int4awq strip holds a bf16 scale and a bf16 bias per row and 64-wide k-tile,
-so the result takes 1.083x the bytes of the AWQ checkpoint (group 128).
+quack's int4awq strip holds a bf16 scale and a bf16 bias per row, once per 64-wide k-tile
+in quack 0.6.5 (1.083x the AWQ checkpoint bytes) or once per 128-group (1.023x).
 """
 
 from __future__ import annotations

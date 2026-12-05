@@ -62,9 +62,8 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         layer.scales = torch.nn.Parameter(s, requires_grad=False)
         layer.input_size_per_partition, layer.output_size_per_partition = k, n
         layer.num_groups = k // _GROUP
-        awq_bytes = (
-            sum(t.numel() * t.element_size() for t in (layer.qweight, layer.qzeros))
-            + s.numel()
+        awq_bytes = sum(
+            t.numel() * t.element_size() for t in (layer.qweight, layer.qzeros, s)
         )
         kernel = AWQMarlinLinearKernel(cfg)
         with (
@@ -108,6 +107,7 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
                 t.numel() * t.element_size()
                 for t in (layer.quack_w4_blob, layer.quack_w4_sf)
             )
+            # 1.083x (strip per k-tile, quack 0.6.5) or 1.023x (strip per group)
             self.assertLess(quack_bytes, 1.1 * awq_bytes)
             self._check_parity(
                 kernel, layer, w, n, k, gen, (0, 1, 3, 16, 33, 64, 100, 256, 300, 2048)

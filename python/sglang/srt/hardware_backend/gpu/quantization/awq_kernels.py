@@ -123,7 +123,7 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     blob, sf = awq_to_quack_w4a16(
         layer.qweight.data, layer.qzeros.data, layer.scales.data
     )
-    # quack's weights are 1.083x the AWQ tensors, so they never fit the holes the AWQ
+    # quack's weights are 1.02-1.08x the AWQ tensors, so they never fit the holes the AWQ
     # tensors leave; staging through the host frees both before the final allocation.
     blob, sf = blob.cpu(), sf.cpu()
     del layer.qweight, layer.qzeros, layer.scales
