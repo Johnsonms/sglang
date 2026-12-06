@@ -138,6 +138,54 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
             with self.assertRaisesRegex(ValueError, needle):
                 self._layer(4096, 4096, gen, **kwargs)
 
+    def test_decode_config_qwen3_shapes(self):
+        """The M <= 16 rule used with caller-owned split-k buffers, on the H100 SM count."""
+        from sglang.kernels.ops.gemm.quack_w4a16 import _pick_decode_config
+
+        expected = {
+            (51200, 5120): (64, 16, 1),  # Qwen3-32B gate_up
+            (10240, 5120): (128, 16, 3),  # Qwen3-32B qkv
+            (5120, 8192): (128, 16, 3),  # Qwen3-32B o
+            (5120, 25600): (128, 16, 3),  # Qwen3-32B down
+            (24576, 4096): (64, 16, 1),  # Qwen3-8B gate_up
+            (6144, 4096): (128, 16, 2),  # Qwen3-8B qkv
+            (4096, 4096): (128, 16, 4),  # Qwen3-8B o
+            (4096, 12288): (128, 16, 4),  # Qwen3-8B down
+        }
+        for (n, k), cfg in expected.items():
+            self.assertEqual(_pick_decode_config(n, k, 132), cfg, (n, k))
+
+    def test_split_k_buffers_reused_without_fill(self):
+        """With quack's caller-owned split-k buffers, decode calls reuse the buffers made at
+        load (bit-identical to per-call scratch) and launch no zero-fill kernel."""
+        from sglang.kernels.ops.gemm import quack_w4a16 as qw
+
+        if not qw._quack_has_split_k_buffers():
+            self.skipTest("quack without caller-owned split-k buffers")
+        gen = torch.Generator(device="cuda").manual_seed(4)
+        n, k = 4096, 12288  # (128, 16, 4) at M <= 16
+        kernel, layer, w, _ = self._layer(n, k, gen)
+        key = (torch.cuda.current_device(), n, 128, 16, 4)
+        self.assertIn(key, qw._split_k_buffers)
+        sem = qw._split_k_buffers[key][0]
+        self._check_parity(kernel, layer, w, n, k, gen, (1, 8, 16))
+        torch.cuda.synchronize()
+        self.assertEqual(int(sem.abs().sum()), 0)  # the kernel leaves it reset
+        x = torch.randn(8, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+        kernel.apply(layer, x)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            kernel.apply(layer, x)
+            torch.cuda.synchronize()
+        names = [
+            e.name
+            for e in prof.events()
+            if e.device_type == torch.autograd.DeviceType.CUDA
+        ]
+        self.assertFalse(any("Fill" in nm for nm in names), names)
+
     def test_off_by_default(self):
         gen = torch.Generator(device="cuda").manual_seed(1)
         _, layer, _, _ = self._layer(4096, 4096, gen, enabled=False)

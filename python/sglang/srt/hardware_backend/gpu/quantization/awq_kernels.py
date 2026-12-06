@@ -152,9 +152,17 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     torch.cuda.empty_cache()
     layer.quack_w4_blob = torch.nn.Parameter(blob.to(device), requires_grad=False)
     layer.quack_w4_sf = torch.nn.Parameter(sf.to(device), requires_grad=False)
-    # quack 0.6.5 shares one split-k semaphore per shape across callers: safe for the
-    # serial replays of one stream, not for two micro-batches in flight together.
+    # Split-k reuses one semaphore per weight shape across calls (quack 0.6.5 caches it
+    # internally; newer quack takes caller-owned buffers, allocated here outside CUDA-graph
+    # capture): safe for the serial replays of one stream, not for two micro-batches in
+    # flight together.
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
+    if layer.quack_w4_split_k_ok:
+        from sglang.kernels.ops.gemm.quack_w4a16 import prepare_split_k_buffers
+
+        prepare_split_k_buffers(
+            layer.quack_w4_blob.shape[0] * 64, layer.input_size_per_partition, device
+        )
 
 
 class AWQMarlinLinearKernel:
