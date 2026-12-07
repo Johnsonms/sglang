@@ -129,6 +129,17 @@ def select_mla_1cta_config(
     )
 
 
+@lru_cache(maxsize=1)
+def _jit_cache():
+    # One cache object per process, like interface.py's compile caches. A fresh
+    # _get_jit_cache() per call starts with an empty in-memory dict, so every call
+    # reloaded the compiled kernel from the persistent cache (about 3 ms of host time
+    # per call, eager extend and decode) or, without one, recompiled it.
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import _get_jit_cache
+
+    return _get_jit_cache("fwd_mla_1cta")
+
+
 def _layout_key(t: Optional[torch.Tensor]):
     if t is None:
         return None
@@ -187,7 +198,6 @@ def flash_attn_mla_1cta_fwd(
         return out_b.squeeze(1), lse_b.squeeze(1) if lse_b is not None else None
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
         _flash_attn_fwd_combine,
-        _get_jit_cache,
     )
     from sglang.kernels.ops.attention.flash_attn.cute.upstream.flash_fwd_mla_1cta_kb64_sm100 import (
         FlashAttentionMLAForward1CtaKb64Sm100,
@@ -273,7 +283,7 @@ def flash_attn_mla_1cta_fwd(
         ),
         device.index,
     )
-    cache = _get_jit_cache("fwd_mla_1cta")
+    cache = _jit_cache()
     if compile_key not in cache:
         qhead_per_kvhead = num_head // num_head_kv
         common = dict(
