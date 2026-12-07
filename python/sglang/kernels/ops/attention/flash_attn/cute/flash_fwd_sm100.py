@@ -195,7 +195,10 @@ class DescaleTensors(NamedTuple):
     v_descale: Optional[cute.Tensor] = None
 
     def __new_from_mlir_values__(self, values):
-        return DescaleTensors(*((*values, None, None, None)[:3]))
+        # Only the present members were extracted: put each value back in its own
+        # slot (Dao-AILab/flash-attention 2a92225a).
+        values = iter(values)
+        return DescaleTensors(*(None if t is None else next(values) for t in self))
 
 
 class SfS2TCopies(NamedTuple):
@@ -3950,7 +3953,17 @@ class FlashAttentionForwardSm100:
                 descale_tensors, batch_idx, kv_head_idx
             )
 
-            max_offset = 8 if cutlass.const_expr(self.v_mma_dtype.width == 8) else 0
+            # P is scaled by 2^max_offset before the FP8 conversion. With rescale_threshold > 0
+            # the row max can be stale by up to rescale_threshold (in log2 units), so P can reach
+            # 2^(max_offset + rescale_threshold). max_offset + rescale_threshold must stay within
+            # log2(fp8_max) (448 = 2^8.8 for e4m3fn, 57344 = 2^15.8 for e5m2), otherwise the
+            # largest probabilities saturate and accuracy degrades
+            # (Dao-AILab/flash-attention 2409214a).
+            max_offset = (
+                4
+                if cutlass.const_expr(self.v_mma_dtype is cutlass.Float8E4M3FN)
+                else 8 if cutlass.const_expr(self.v_mma_dtype.width == 8) else 0
+            )
             if const_expr(self.has_bias):
                 softmax_scale_log2_eff = softmax_scale_log2
                 softmax_scale_eff = base_softmax_scale * qk_descale
@@ -4634,13 +4647,19 @@ class FlashAttentionForwardSm100:
             else:
                 softmax_scale_log2_eff = softmax_scale_log2
 
+            # Must match the softmax warp's max_offset (see comment there);
+            # max_offset_scale = 2^max_offset.
             max_offset = (
-                Float32(8.0)
+                Float32(4.0)
+                if cutlass.const_expr(self.v_mma_dtype is cutlass.Float8E4M3FN)
+                else Float32(8.0)
                 if cutlass.const_expr(self.v_mma_dtype.width == 8)
                 else Float32(0.0)
             )
             max_offset_scale = (
-                Float32(256.0)
+                Float32(16.0)
+                if cutlass.const_expr(self.v_mma_dtype is cutlass.Float8E4M3FN)
+                else Float32(256.0)
                 if cutlass.const_expr(self.v_mma_dtype.width == 8)
                 else Float32(1.0)
             )
