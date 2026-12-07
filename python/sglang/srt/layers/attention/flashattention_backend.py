@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -67,6 +68,8 @@ from sglang.srt.speculative.ragged_verify import (
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -180,6 +183,22 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+
+
+def fa3_can_route_image_masks_to_fa4(
+    device_capability, kv_cache_dtype: torch.dtype, fa4_casts_fp8_kv: bool, head_dim
+) -> bool:
+    """Whether the fa3 backend can run a model's image-mask prefills on FA4.
+
+    Image masks exist only in FA4, so fa3 hands those prefills to FA4's SM90
+    path (_ver_for(needs_fa4=True)). That path reads a BF16 KV cache, or an
+    fp8_e4m3 cache (casting K/V in-kernel) only at head_dim 256 or 512.
+    """
+    if device_capability[0] != 9:
+        return False
+    if kv_cache_dtype == torch.bfloat16:
+        return True
+    return fa4_casts_fp8_kv and head_dim in (256, 512)
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -383,6 +402,30 @@ class FlashAttentionBackend(AttentionBackend):
                 f"the fa3 backend runs head_dim {model_head_dim} layers on FA4. "
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
+        self.fa3_image_masks_on_fa4 = (
+            self.fa_impl_ver == 3
+            and self.model_uses_image_masks
+            and not self.use_mla
+            and fa3_can_route_image_masks_to_fa4(
+                device_capability,
+                self.kv_cache_dtype,
+                self.fa4_casts_fp8_kv,
+                model_head_dim,
+            )
+        )
+        if (
+            self.fa_impl_ver == 3
+            and self.model_uses_image_masks
+            and not self.fa3_image_masks_on_fa4
+        ):
+            logger.warning(
+                "The fa3 backend cannot hand this model's bidirectional image "
+                "attention to FA4 (needs SM90 with a BF16 KV cache, or an "
+                "fp8_e4m3 KV cache at head_dim 256/512; got "
+                f"sm{device_capability[0]}{device_capability[1]}, "
+                f"{self.kv_cache_dtype_str} KV, head_dim {model_head_dim}). "
+                "Image tokens stay causal."
+            )
         self._init_flash_attention_functions(device_capability)
 
         # Store head info for precomputing FA3 scheduler metadata
@@ -465,9 +508,7 @@ class FlashAttentionBackend(AttentionBackend):
             self._get_scheduler_metadata = get_scheduler_metadata
             self._get_fa_runtime_policy = None
             self._fa_kernels = {3: (flash_attn_varlen_func, flash_attn_with_kvcache)}
-            if self.fa3_upgrades_to_fa4 or self._fa3_wants_fa4_image_masks(
-                device_capability
-            ):
+            if self.fa3_upgrades_to_fa4 or self.fa3_image_masks_on_fa4:
                 self._fa_kernels[4] = _load_fa4_kernels(device_capability)[:2]
                 self.fa4_image_masks = True
         elif self.fa_impl_ver == 4:
@@ -480,17 +521,6 @@ class FlashAttentionBackend(AttentionBackend):
             self.fa4_image_masks = True
         else:
             raise ValueError(f"Invalid version: {self.fa_impl_ver=}")
-
-    def _fa3_wants_fa4_image_masks(self, device_capability) -> bool:
-        # Image-block masks exist only in FA4, so on fa3 a model's image
-        # prefills go there (_ver_for(needs_fa4=True)). That needs SM90+ and a
-        # KV cache dtype FA4 reads; otherwise the model keeps its fallback.
-        return (
-            not self.use_mla
-            and device_capability[0] >= 9
-            and self.model_uses_image_masks
-            and (self.kv_cache_dtype == torch.bfloat16 or self.fa4_casts_fp8_kv)
-        )
 
     # Every kernel call goes through these two with the layer's version from
     # _ver_for; a subclass swaps the FA build in self._fa_kernels.
@@ -511,6 +541,53 @@ class FlashAttentionBackend(AttentionBackend):
                 kwargs["k_descale"] = k_descale[:1].expand(batch, -1)
                 kwargs["v_descale"] = kwargs["v_descale"][:1].expand(batch, -1)
         return self._fa_kernels[ver][1](*args, **kwargs)
+
+    def _extend_image_ranges(
+        self, layer: RadixAttention, forward_batch: ForwardBatch, score_mod
+    ) -> Optional[torch.Tensor]:
+        """The model's image_token_ranges if this prefill can apply them.
+
+        Image masks run as an FA4 mask_mod on standard paged MHA prefill. In
+        any other setup the layer warns once and keeps causal attention, as
+        trtllm_mha does, instead of failing the request.
+        """
+        metadata = self.forward_metadata
+        ranges = metadata.image_token_ranges
+        if ranges is None:
+            return None
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        )
+        if 4 not in self._fa_kernels and self.fa_impl_ver != 4:
+            reason = "FA4 kernels are not loaded"
+        elif self.use_mla:
+            reason = "MLA"
+        elif is_cp_active(forward_batch):
+            reason = "context parallelism"
+        elif self.local_attn_builder is not None and self.local_attn_builder.applies(
+            layer, metadata
+        ):
+            reason = "local attention"
+        elif (
+            forward_batch.forward_mode.is_target_verify()
+            and self.topk > 1
+            and not is_swa_layer
+        ):
+            reason = "cascade attention"
+        elif self.fa_skip_kv_cache:
+            reason = "fa_skip_kv_cache"
+        elif metadata.swa_spec_metadata is not None:
+            reason = "speculative sliding-window metadata"
+        elif metadata is self.full_cg_prefill_metadata:
+            reason = "full prefill CUDA graphs"
+        elif score_mod is not None:
+            reason = "a score_mod"
+        else:
+            return ranges
+        logger.warning_once(
+            f"FA4 image masks are not applied with {reason}; image tokens stay causal."
+        )
+        return None
 
     def _ver_for(self, layer: RadixAttention, *, needs_fa4: bool = False) -> int:
         # FA3 kernels stop at head_dim 256; image masks exist only in FA4.
@@ -1796,9 +1873,8 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        ver = self._ver_for(
-            layer, needs_fa4=self.forward_metadata.image_token_ranges is not None
-        )
+        image_ranges = self._extend_image_ranges(layer, forward_batch, score_mod)
+        ver = self._ver_for(layer, needs_fa4=image_ranges is not None)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -1912,29 +1988,13 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
-            if (
-                ver != 4
-                or cp_active
-                or use_local_attn
-                or use_cascade_attn
-                or self.use_mla
-                or self.fa_skip_kv_cache
-                or metadata.swa_spec_metadata is not None
-                or metadata is self.full_cg_prefill_metadata
-                or score_mod is not None
-            ):
-                raise NotImplementedError(
-                    "FA4 image masks require standard paged MHA prefill without "
-                    "context parallelism, full prefill graphs, speculative metadata, "
-                    "or score modifiers."
-                )
+        if image_ranges is not None:
             from sglang.kernels.ops.attention.flash_attention_v4 import (
                 make_image_mask_mod,
             )
 
             kwargs["mask_mod"] = make_image_mask_mod(window_size[0])
-            kwargs["aux_tensors"] = [metadata.image_token_ranges, metadata.cu_seqlens_q]
+            kwargs["aux_tensors"] = [image_ranges, metadata.cu_seqlens_q]
             # The callback permits future keys within an image. Built-in
             # causal/window pruning would discard those keys before the mask.
             causal = False
