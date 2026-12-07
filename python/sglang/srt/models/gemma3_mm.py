@@ -105,6 +105,10 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
     config_class = Gemma3Config
     """Gemma3 multimodal model for conditional generation."""
 
+    # Image tokens attend bidirectionally within their image; the fa3 backend
+    # loads FA4 for these masks (prepare_attn_masks sets image_token_ranges).
+    uses_fa4_image_masks = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -210,7 +214,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         prefill_backend = getattr(backend, "prefill_backend", backend)
         if not hasattr(prefill_backend, "forward_metadata"):
             prefill_backend = backend
-        if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
+        if getattr(prefill_backend, "fa4_image_masks", False) or getattr(
             prefill_backend, "supports_image_token_ranges", False
         ):
             # Per-token inclusive image ranges (-1 for text) instead of a dense
