@@ -253,6 +253,17 @@ def flash_attn_mla_1cta_fwd(
         else (page_size % 64 == 0 if config.kb64 else page_size == config.tile_n)
     )
     rescale_threshold = 8.0
+    # TMA pages: the load warp bounds the V loads of a sequence's last, partially used page by a
+    # per-CTA copy of the V descriptor, so the rows past seqused_k (stale, possibly NaN) arrive
+    # zero-filled. A tile holds at least one token's rows of one KV head, so ceil(heads per KV
+    # head / 64) tiles per token bound the grid; persistent (CLC) grids are at most 2 x num_sms.
+    tensormap_workspace = None
+    if paged_kv_tma:
+        n_q_tokens = q.shape[0] if cu_seqlens_q is not None else q.shape[0] * q.shape[1]
+        tiles_per_token = (num_head // num_head_kv + 63) // 64
+        n_tiles = n_q_tokens * num_head_kv * tiles_per_token * num_splits
+        n_ctas = max(2 * n_tiles, 2 * get_num_sms(device.index)) + 8
+        tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=device)
     compile_key = (
         # The kernel specializes on split-KV on or off, not on the split count: keying on
         # the count would JIT-compile again for every new batch shape.
@@ -350,6 +361,11 @@ def flash_attn_mla_1cta_fwd(
             None,  # window_size_right
             learnable_sink=None,
             mOlo=None,
+            tensormap_workspace=(
+                to_cute_tensor(tensormap_workspace, assumed_align=128, leading_dim=1)
+                if tensormap_workspace is not None
+                else None
+            ),
             stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options=options,
         )
@@ -374,6 +390,7 @@ def flash_attn_mla_1cta_fwd(
         None,
         None,
         None,
+        tensormap_workspace,
     )
     if is_split_kv:
         lse_combine = None
