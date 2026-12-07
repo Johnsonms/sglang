@@ -27,6 +27,7 @@ def _backend():
     backend.kv_cache_dtype_str = "float8_e4m3fn"
     backend.kv_cache_is_mxfp8 = False
     backend.fa4_casts_fp8_kv = False
+    backend.use_mla = False
     backend.fa_impl_ver = 3
     backend.num_splits = 4
     return backend
@@ -144,23 +145,28 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         Q against the fp8_e4m3 cache, so `--attention-backend fa4
         --kv-cache-dtype fp8_e4m3` failed on the first prefill (q.dtype !=
         k.dtype). Q stays BF16 where FA4 prefill does not read the fp8 cache:
-        the skip-KV-cache path, and FA4 outside SM100."""
-        layer = SimpleNamespace(
+        the skip-KV-cache path, MLA's MHA prefill (DeepSeek-V2-Lite: head_dim
+        192, BF16 k/v from the batch, which an FP8 Q would cast without a
+        scale), and FA4 outside SM100."""
+        mha = SimpleNamespace(
             head_dim=128, k_scale=torch.tensor(0.5), v_scale=torch.tensor(0.25)
         )
-        q = torch.ones(2, 128, dtype=torch.bfloat16)
+        mla_mha = SimpleNamespace(head_dim=192, k_scale=None, v_scale=None)
         cases = (
-            ("SM100", (10, 0), False, torch.float8_e4m3fn),
-            ("SM100 skip-KV-cache prefill", (10, 0), True, torch.bfloat16),
-            ("SM120", (12, 0), False, torch.bfloat16),
+            ("SM100", mha, (10, 0), False, False, torch.float8_e4m3fn),
+            ("SM100 skip-KV-cache prefill", mha, (10, 0), True, False, torch.bfloat16),
+            ("SM100 MLA prefill", mla_mha, (10, 0), False, True, torch.bfloat16),
+            ("SM120", mha, (12, 0), False, False, torch.bfloat16),
         )
-        for label, capability, skip_kv_cache, q_dtype in cases:
+        for label, layer, capability, skip_kv_cache, use_mla, q_dtype in cases:
             with self.subTest(label):
                 backend = _backend()
                 backend.kv_cache_dtype = torch.float8_e4m3fn
                 backend.fa_impl_ver = 4
                 backend.device_capability = capability
                 backend.fa_skip_kv_cache = skip_kv_cache
+                backend.use_mla = use_mla
+                q = torch.ones(2, layer.head_dim, dtype=torch.bfloat16)
                 q_out, _, _, k_descale, v_descale = backend.prepare_paged_mha_query(
                     q,
                     None,
@@ -173,8 +179,9 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
                 )
                 self.assertEqual(q_out.dtype, q_dtype)
                 quantized = q_dtype == torch.float8_e4m3fn
-                self.assertEqual(k_descale is not None, quantized)
-                self.assertEqual(v_descale is not None, quantized)
+                has_scale = layer.k_scale is not None
+                self.assertEqual(k_descale is not None, quantized and has_scale)
+                self.assertEqual(v_descale is not None, quantized and has_scale)
 
 
 def _load_fa4_kernels(*, deterministic):
