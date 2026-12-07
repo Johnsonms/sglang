@@ -22,11 +22,6 @@ _MAX_SPLITS = 128
 # blocks takes at least min(8, ceil(n / 32)) blocks per split, i.e. about 32 splits up to 16k
 # keys and 512 keys per split beyond. Measured on B200 decode (bs1, 16 heads, 512 to 64k keys).
 MLA_KB64_SPLIT_FLOOR = (32, 8)
-# Decode keeps the 2-CTA kernel when splits * max_seqlen_k <= this * heads and the batch gives
-# the 2-CTA kernel at least a fifth of the SMs. Fitted on B200 (16/32/64 heads, B 16-96,
-# 512-2k keys): e.g. 16 heads at B=64 (2 splits) up to 1k keys,
-# 32 heads at B=48 (3 splits) up to 1.3k keys, 64 heads at B=32 (4 splits) up to 2k keys.
-_KB64_SHORT_SPLIT_KEYS_PER_HEAD = 128
 
 
 class Mla1CtaConfig(NamedTuple):
@@ -118,22 +113,11 @@ def select_mla_1cta_config(
             max_splits = max(1, num_n_blocks // (4 if kb64 else 1))
         max_splits = min(_MAX_SPLITS, max_splits)
         splits = _num_splits_heuristic(num_tiles, num_sms, num_n_blocks, max_splits)
-        # Too few splits for 1CTA to beat 2CTA: upstream uses 2 on kb64 and 5 on the 128-key
-        # mainloop. On B200 decode kb64 needed more splits as real heads grow (H32: 3, H64: 4).
-        min_splits = min(4, 1 + _ceil_div(nheads_per_kv, 16)) if kb64 else 5
+        # Too few splits for 1CTA to beat 2CTA: 2 on kb64 and 5 on the 128-key mainloop, as
+        # upstream. (A head-aware kb64 minimum was needed only while decode ran the varlen
+        # combine; see flash_attn_mla_1cta_fwd.)
+        min_splits = 2 if kb64 else 5
         if splits < min_splits and not route_unsplit():
-            return None
-        if (
-            split_floor is not None
-            and splits >= min_splits
-            and 5 * ctas_2cta >= num_sms
-            and not (pads_dense and nheads_per_kv <= 32)
-            and splits * max_seqlen_k <= _KB64_SHORT_SPLIT_KEYS_PER_HEAD * nheads_per_kv
-        ):
-            # Short live context at a batch that already gives the 2-CTA kernel a fifth of the
-            # SMs: each split's few keys do not pay for the 1-CTA prologue and the combine, and
-            # one 2-CTA pass over the whole context is faster. Only a live
-            # max_seqlen_k (eager) gets here; a capacity bound (CUDA graphs) never does.
             return None
     return Mla1CtaConfig(
         kb64=kb64,
@@ -168,6 +152,7 @@ def flash_attn_mla_1cta_fwd(
     page_table: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     return_lse: bool = False,
+    max_seqlen_q: Optional[int] = None,
 ):
     """Absorbed MLA forward on the 1-CTA kernel, then the split-KV combine.
 
@@ -175,6 +160,31 @@ def flash_attn_mla_1cta_fwd(
     (..., h_k, 64); v: latent cache (..., h_k, 512); paged caches are
     (num_pages, page_size, h_k, d). Returns (out, lse or None).
     """
+    if (
+        cu_seqlens_q is not None
+        and seqused_q is None
+        and max_seqlen_q == 1
+        and q.shape[0] == cu_seqlens_q.shape[0] - 1
+    ):
+        # Varlen decode with one token per sequence (at most one each, and as many tokens as
+        # sequences) is the batched layout with seqlen 1. Run it batched: the varlen combine
+        # launches a grid over total_q for every sequence (O(batch^2) CTAs, 20 us at batch
+        # 64 on B200), the batched one over each sequence's own rows (3.4 us).
+        out_b, lse_b = flash_attn_mla_1cta_fwd(
+            q.unsqueeze(1),
+            k,
+            v,
+            qv.unsqueeze(1),
+            config,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            seqused_k=seqused_k,
+            cu_seqlens_k=cu_seqlens_k,
+            page_table=page_table,
+            out=out.unsqueeze(1) if out is not None else None,
+            return_lse=return_lse,
+        )
+        return out_b.squeeze(1), lse_b.squeeze(1) if lse_b is not None else None
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
         _flash_attn_fwd_combine,
         _get_jit_cache,
