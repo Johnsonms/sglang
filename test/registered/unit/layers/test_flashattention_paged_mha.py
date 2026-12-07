@@ -139,6 +139,43 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         self.assertIsNone(k_descale)
         self.assertIsNone(v_descale)
 
+    def test_fa4_prefill_quantizes_q_for_an_fp8_cache_on_sm100(self):
+        """BUG REGRESSION. FA4 takes Q in the K/V dtype. Its prefill kept a BF16
+        Q against the fp8_e4m3 cache, so `--attention-backend fa4
+        --kv-cache-dtype fp8_e4m3` failed on the first prefill (q.dtype !=
+        k.dtype). Q stays BF16 where FA4 prefill does not read the fp8 cache:
+        the skip-KV-cache path, and FA4 outside SM100."""
+        layer = SimpleNamespace(
+            head_dim=128, k_scale=torch.tensor(0.5), v_scale=torch.tensor(0.25)
+        )
+        q = torch.ones(2, 128, dtype=torch.bfloat16)
+        cases = (
+            ("SM100", (10, 0), False, torch.float8_e4m3fn),
+            ("SM100 skip-KV-cache prefill", (10, 0), True, torch.bfloat16),
+            ("SM120", (12, 0), False, torch.bfloat16),
+        )
+        for label, capability, skip_kv_cache, q_dtype in cases:
+            with self.subTest(label):
+                backend = _backend()
+                backend.kv_cache_dtype = torch.float8_e4m3fn
+                backend.fa_impl_ver = 4
+                backend.device_capability = capability
+                backend.fa_skip_kv_cache = skip_kv_cache
+                q_out, _, _, k_descale, v_descale = backend.prepare_paged_mha_query(
+                    q,
+                    None,
+                    None,
+                    layer,
+                    logical_batch_size=2,
+                    kv_head_num=1,
+                    is_prefill=True,
+                    ver=4,
+                )
+                self.assertEqual(q_out.dtype, q_dtype)
+                quantized = q_dtype == torch.float8_e4m3fn
+                self.assertEqual(k_descale is not None, quantized)
+                self.assertEqual(v_descale is not None, quantized)
+
 
 def _load_fa4_kernels(*, deterministic):
     batch_invariance = MagicMock()
