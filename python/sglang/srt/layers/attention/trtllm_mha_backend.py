@@ -206,10 +206,18 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+    # [extend_tokens, 2] absolute inclusive image range of each query token
+    # (-1 for text), set by models with bidirectional image attention.
+    image_token_ranges: Optional[torch.Tensor] = None
+    # Memoized per-token (starts, ends) K/V windows, keyed by window_left.
+    image_window_bounds: Optional[dict] = None
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     """TRTLLM MHA attention kernel from flashinfer."""
+
+    # Prefill honours metadata.image_token_ranges (see _image_window_bounds).
+    supports_image_token_ranges = True
 
     # Build the page table on-device from seq_lens (incl. the SWA-translated table
     # via the full->SWA lookup; see _fill_page_table_device), so we never need the
@@ -2182,6 +2190,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 or 0.0,
             )
         else:
+            image_bounds = self._image_window_bounds(
+                layer, q.shape[0], cp_active or uses_native_fp4
+            )
 
             def _trtllm_context_attn(
                 q_chunk,
@@ -2203,6 +2214,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if zigzag_swa_pt is not None:
                         if self._is_window_layer(layer):
                             block_tables = zigzag_swa_pt
+                window_kwargs = {"window_left": layer.sliding_window_size}
+                if image_bounds is not None:
+                    starts, ends = image_bounds
+                    window_kwargs = {
+                        "variable_window_token_starts": starts[: q_chunk.shape[0]],
+                        "variable_window_token_ends": ends[: q_chunk.shape[0]],
+                    }
                 return flashinfer.prefill.trtllm_batch_context_with_kv_cache(
                     query=q_chunk,
                     kv_cache=kv_cache,
@@ -2216,7 +2234,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     batch_size=cu_seqlens_q.shape[0] - 1,
                     cum_seq_lens_q=cu_seqlens_q,
                     cum_seq_lens_kv=cu_seqlens_kv,
-                    window_left=layer.sliding_window_size,
+                    **window_kwargs,
                     sinks=attention_sink,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
                     out=out,
@@ -2294,6 +2312,54 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
         return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
+
+    def _image_window_bounds(self, layer, num_q_rows: int, unsupported: bool):
+        """Per-token inclusive K/V windows for same-image bidirectional attention.
+
+        A query in an image sees keys up to the image end, any other query
+        sees keys up to itself, and sliding layers keep their left bound. The
+        bounds are nondecreasing within each request, as trtllm-gen requires.
+        """
+        metadata = self.forward_metadata
+        ranges = metadata.image_token_ranges
+        if ranges is None or layer.attn_type != AttentionType.DECODER:
+            return None
+        if unsupported:
+            logger.warning_once(
+                "trtllm_mha does not apply bidirectional image attention with "
+                "context parallelism or NVFP4 KV; image tokens stay causal."
+            )
+            return None
+        if metadata.image_window_bounds is None:
+            metadata.image_window_bounds = {}
+        window_left = layer.sliding_window_size
+        window_left = -1 if window_left is None else window_left
+        if window_left not in metadata.image_window_bounds:
+            # Absolute position of every query row: cached prefix + row offset.
+            cu_q = metadata.cu_seqlens_q
+            q_lens = cu_q[1:] - cu_q[:-1]
+            req = torch.repeat_interleave(
+                torch.arange(q_lens.shape[0], device=cu_q.device),
+                q_lens,
+                output_size=ranges.shape[0],
+            )
+            row = torch.arange(ranges.shape[0], device=cu_q.device, dtype=torch.int32)
+            abs_q = row - cu_q[req] + metadata.cache_seqlens_int32[req] - q_lens[req]
+            ends = torch.where(ranges[:, 1] >= 0, ranges[:, 1], abs_q)
+            if window_left >= 0:
+                starts = (abs_q - window_left).clamp_(min=0)
+            else:
+                starts = torch.zeros_like(abs_q)
+            # Rows padded past the real tokens attend only key 0.
+            pad = num_q_rows - ranges.shape[0]
+            if pad > 0:
+                starts = torch.nn.functional.pad(starts, (0, pad))
+                ends = torch.nn.functional.pad(ends, (0, pad))
+            metadata.image_window_bounds[window_left] = (
+                starts.to(torch.int32).contiguous(),
+                ends.to(torch.int32).contiguous(),
+            )
+        return metadata.image_window_bounds[window_left]
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):
