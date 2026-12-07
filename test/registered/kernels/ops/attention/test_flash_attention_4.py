@@ -1522,6 +1522,159 @@ def test_flash_attn_qv_1cta_split_kv_decode(
         assert err.mean().item() <= 2 * pt_err.mean().item()
 
 
+def _mla_1cta_tail_nan_case(
+    page_size, nheads, seqlen_q, seqlens_q, seqlen_k, num_splits
+):
+    """Run absorbed-MLA decode through flash_attn_with_kvcache (ver=4) with a zero and a
+    NaN tail past cache_seqlens in each request's last page; returns the 1-CTA configs it
+    ran, both outputs, and the inputs for a reference check."""
+    from unittest import mock
+
+    import sglang.kernels.ops.attention.flash_attention_v4 as fa4_module
+
+    device, dtype = "cuda", torch.bfloat16
+    d, dv = 64, 512
+    batch_size = len(seqlens_q)
+    torch.random.manual_seed(nheads + page_size + batch_size)
+    _, _, page_table, k_cache, v_cache, _ = _generate_block_kvcache(
+        seqlen_k, page_size, batch_size, 1, d, dv, device, dtype, dtype
+    )
+    cache_seqlens = torch.randint(
+        seqlen_q, seqlen_k + 1, (batch_size,), dtype=torch.int32, device=device
+    )
+    total_q = sum(seqlens_q)
+    q = torch.randn(total_q, nheads, d, device=device, dtype=dtype)
+    qv = torch.randn(total_q, nheads, dv, device=device, dtype=dtype)
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device=device
+    )
+    caches = {}
+    for tail in ("zero", "nan"):
+        k_t, v_t = k_cache.clone(), v_cache.clone()
+        for b, s_k in enumerate(cache_seqlens.tolist()):
+            if s_k % page_size:
+                page = page_table[b, s_k // page_size].item()
+                for t in (k_t, v_t):
+                    t[page, s_k % page_size :] = 0 if tail == "zero" else float("nan")
+        caches[tail] = (k_t, v_t)
+
+    configs, fwd = [], fa4_module.flash_attn_mla_1cta_fwd
+
+    def record(*args, **kwargs):
+        configs.append(args[4])
+        return fwd(*args, **kwargs)
+
+    outs = {}
+    with mock.patch.object(fa4_module, "flash_attn_mla_1cta_fwd", record):
+        for tail, (k_t, v_t) in caches.items():
+            outs[tail] = flash_attn_with_kvcache(
+                q=q,
+                k_cache=k_t,
+                v_cache=v_t,
+                qv=qv,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=seqlen_q,
+                causal=True,
+                num_splits=num_splits,
+                return_softmax_lse=True,
+                ver=4,
+            )
+    torch.cuda.synchronize()
+    return (
+        configs,
+        outs,
+        (q, qv, caches["zero"], page_table, cache_seqlens, cu_seqlens_q),
+    )
+
+
+def _check_mla_1cta_tail_nan(outs, inputs, page_size, seqlens_q, live):
+    (out_zero, lse_zero), (out_nan, lse_nan) = outs["zero"], outs["nan"]
+    assert torch.isfinite(out_nan).all(), (~torch.isfinite(out_nan)).float().mean()
+    assert torch.equal(out_nan, out_zero)
+    assert torch.equal(lse_nan, lse_zero)
+    q, qv, (k_cache, v_cache), page_table, cache_seqlens, cu_seqlens_q = inputs
+    scale = 1.0 / math.sqrt(q.shape[-1] + qv.shape[-1])
+    device, dtype = q.device, q.dtype
+    for b in live:
+        s_k, start = cache_seqlens[b].item(), cu_seqlens_q[b].item()
+        rows = (
+            page_table[b].long()[:, None] * page_size
+            + torch.arange(page_size, device=device)
+        ).flatten()[:s_k]
+        k = k_cache.flatten(0, 1)[rows, 0].float()
+        v = v_cache.flatten(0, 1)[rows, 0].float()
+        for i in range(seqlens_q[b]):
+            t = start + i
+            # causal, bottom-right aligned: token i of n sees keys [0, s_k - n + i]
+            n_keys = s_k - seqlens_q[b] + i + 1
+            scores = (
+                q[t].float() @ k[:n_keys].T + qv[t].float() @ v[:n_keys].T
+            ) * scale
+            probs = torch.softmax(scores, dim=-1)
+            out_ref = probs @ v[:n_keys]
+            out_pt = (probs.to(dtype).float() @ v[:n_keys]).to(dtype).float()
+            pt_err = (out_pt - out_ref).abs().max().item()
+            assert (
+                out_zero[t].float() - out_ref
+            ).abs().max().item() <= 2 * pt_err + 1e-5
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+@pytest.mark.parametrize("num_splits", [0, 8])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize(
+    "nheads,seqlen_q,kb64",
+    [(16, 1, True), (64, 1, True), (128, 1, False), (16, 2, False)],
+    ids=["kb64-h16", "kb64-h64", "128key-h128", "128key-h16-sq2"],
+)
+def test_flash_attn_qv_1cta_paged_tail_nan(
+    page_size, nheads, seqlen_q, kb64, num_splits
+):
+    """KV pages are recycled without clearing, so the rows past cache_seqlens in a
+    request's last page may hold NaN. At page_size 64 / 128 the 1-CTA kernels load
+    whole pages by TMA (kb64 at page_size % 64 == 0, the 128-key mainloop at 128);
+    P = 0 times a NaN V row is NaN unless those rows arrive zero-filled. The output
+    must be finite, bitwise equal to the zero-tail run, and match an fp32 reference."""
+    batch_size = 8
+    seqlens_q = [seqlen_q] * batch_size
+    configs, outs, inputs = _mla_1cta_tail_nan_case(
+        page_size, nheads, seqlen_q, seqlens_q, 2048, num_splits
+    )
+    assert len(configs) == 2 and all(c.kb64 == kb64 for c in configs), configs
+    _check_mla_1cta_tail_nan(outs, inputs, page_size, seqlens_q, range(batch_size))
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize(
+    "nheads,seqlen_q,kb64",
+    [(16, 1, True), (128, 1, False), (16, 2, False)],
+    ids=["kb64-h16", "128key-h128", "128key-h16-sq2"],
+)
+def test_flash_attn_qv_1cta_paged_varlen_empty(page_size, nheads, seqlen_q, kb64):
+    """Varlen decode where most cu_seqlens_q entries are empty (DP-attention or graph
+    padding): the varlen scheduler pads every entry by up to one tile, so the per-CTA
+    descriptor workspace of TMA pages must count the batch entries, not only the
+    tokens. NaN page tails as in test_flash_attn_qv_1cta_paged_tail_nan."""
+    batch_size, n_live = 1023, 64
+    generator = torch.Generator().manual_seed(0)
+    live = sorted(torch.randperm(batch_size, generator=generator)[:n_live].tolist())
+    seqlens_q = [seqlen_q if b in live else 0 for b in range(batch_size)]
+    configs, outs, inputs = _mla_1cta_tail_nan_case(
+        page_size, nheads, seqlen_q, seqlens_q, 384, 8
+    )
+    assert len(configs) == 2 and all(c.kb64 == kb64 for c in configs), configs
+    _check_mla_1cta_tail_nan(outs, inputs, page_size, seqlens_q, live)
+
+
 def test_select_mla_1cta_config_live_length():
     """Split sizing from a host-side live length (B200 SM count): a short context
     gets fewer splits than the capacity bound, with the same per-sequence floor,
