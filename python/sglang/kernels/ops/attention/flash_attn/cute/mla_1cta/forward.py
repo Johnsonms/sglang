@@ -1,0 +1,337 @@
+"""Host side of the 1-CTA absorbed-MLA forward with split-KV (SM100/SM110).
+
+Inference only: 16-bit Q/K/V, dense or paged KV, no descales, softcap, window or sink.
+The routing and split heuristic follow upstream flash-attention cee70605
+(flash_attn/cute/config.py: mla_1cta_route, can_use_mla_kb64, select_mla_tiles,
+select_mla_fwd_config); the launch follows its interface.py _flash_attn_fwd (qv branch).
+"""
+
+from functools import lru_cache
+from typing import NamedTuple, Optional
+
+import cutlass.cute as cute
+import torch
+
+from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta.cute_dsl_utils import (
+    to_cute_tensor,
+)
+
+MLA_KB64_TILE_MN = (64, 64)
+MLA_KB64_MIN_BLOCKS_PER_SPLIT = 4
+_MAX_SPLITS = 128
+
+
+class Mla1CtaConfig(NamedTuple):
+    kb64: bool  # 64-key-block mainloop (else the 128-key mainloop)
+    tile_n: int
+    num_splits: int
+    use_clc_scheduler: bool
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+@lru_cache(maxsize=None)
+def get_num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _num_splits_heuristic(total_mblocks, num_sms, num_n_blocks, max_splits) -> int:
+    if num_n_blocks <= 4 or total_mblocks == 0:
+        return 1
+    return max(1, min(num_sms // total_mblocks, max_splits, num_n_blocks))
+
+
+@lru_cache(maxsize=1024)
+def select_mla_1cta_config(
+    *,
+    num_sms: int,
+    batch_size: int,
+    total_q: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads_kv: int,
+    nheads_per_kv: int,
+    num_splits: int,
+) -> Optional[Mla1CtaConfig]:
+    """Return the 1-CTA config for a dense MLA call, or None to keep the 2-CTA kernel.
+
+    num_splits < 1 asks for the split heuristic; num_splits > 1 is an explicit split count.
+    """
+    if not 0 < nheads_per_kv <= 128:
+        return None
+    auto_split = num_splits < 1
+    # 2CTA pads a non-power-of-two MQA head count to 64+ rows; 1CTA packs any ratio.
+    pads_dense = num_heads_kv == 1 and nheads_per_kv & (nheads_per_kv - 1) != 0
+    ctas_2cta = 2 * num_heads_kv * batch_size
+
+    def route_unsplit() -> bool:
+        if pads_dense and nheads_per_kv <= 32:
+            return True
+        if max_seqlen_q * nheads_per_kv > 64:
+            return False
+        return ctas_2cta > num_sms
+
+    kb64 = nheads_per_kv == 64 or (num_heads_kv == 1 and max_seqlen_q == 1)
+    kb64 = kb64 and nheads_per_kv <= 64
+    if kb64:
+        tile_m, tile_n = MLA_KB64_TILE_MN
+        q_stage, rows_per_token, min_blocks = 1, tile_m, MLA_KB64_MIN_BLOCKS_PER_SPLIT
+    else:
+        tile_m, tile_n = 128, 128
+        rows_per_token = nheads_per_kv
+        q_stage = 2 if max_seqlen_q * rows_per_token > tile_m else 1
+        min_blocks = 1
+    if not auto_split:
+        splits = num_splits
+    else:
+        num_n_blocks = _ceil_div(max_seqlen_k, tile_n)
+        m_rows = q_stage * tile_m
+        partial_tiles = 0 if rows_per_token % m_rows == 0 else batch_size - 1
+        num_tiles = num_heads_kv * min(
+            batch_size * _ceil_div(max_seqlen_q * rows_per_token, m_rows),
+            _ceil_div(total_q * rows_per_token, m_rows) + partial_tiles,
+        )
+        max_splits = min(_MAX_SPLITS, max(1, num_n_blocks // min_blocks))
+        splits = _num_splits_heuristic(num_tiles, num_sms, num_n_blocks, max_splits)
+        # Too few splits for 1CTA to beat 2CTA: upstream uses 2 on kb64 and 5 on the 128-key
+        # mainloop. On B200 decode kb64 needed more splits as real heads grow (H32: 3, H64: 4).
+        min_splits = min(4, 1 + _ceil_div(nheads_per_kv, 16)) if kb64 else 5
+        if splits < min_splits and not route_unsplit():
+            return None
+    return Mla1CtaConfig(
+        kb64=kb64,
+        tile_n=tile_n,
+        num_splits=splits,
+        # Dense 128-key mainloop runs without CLC; kb64 uses it on prefill only.
+        use_clc_scheduler=kb64 and max_seqlen_q > 1,
+    )
+
+
+def _layout_key(t: Optional[torch.Tensor]):
+    if t is None:
+        return None
+    # Which modes are unit-stride or broadcast: the compiled layouts depend on these.
+    return (t.ndim, t.dtype, tuple(s if s in (0, 1) else 2 for s in t.stride()))
+
+
+def flash_attn_mla_1cta_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qv: torch.Tensor,
+    config: Mla1CtaConfig,
+    *,
+    softmax_scale: float,
+    causal: bool,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    page_table: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    return_lse: bool = False,
+):
+    """Absorbed MLA forward on the 1-CTA kernel, then the split-KV combine.
+
+    q: rope part (..., h, 64); qv: latent part (..., h, 512); k: rope cache
+    (..., h_k, 64); v: latent cache (..., h_k, 512); paged caches are
+    (num_pages, page_size, h_k, d). Returns (out, lse or None).
+    """
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _flash_attn_fwd_combine,
+        _get_jit_cache,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta.flash_fwd_mla_1cta_kb64_sm100 import (
+        FlashAttentionMLAForward1CtaKb64Sm100,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta.flash_fwd_mla_1cta_sm100 import (
+        FlashAttentionMLAForward1CtaSm100,
+    )
+
+    num_head, head_dim = q.shape[-2:]
+    head_dim_v = qv.shape[-1]
+    num_head_kv = v.shape[-2]
+    device = q.device
+    if cu_seqlens_q is None:
+        batch_size, seqlen_q = q.shape[:2]
+        q_batch_seqlen_shape = (batch_size, seqlen_q)
+        lse_shape = (batch_size, seqlen_q, num_head)
+    else:
+        batch_size = cu_seqlens_q.shape[0] - 1
+        total_q = q.shape[0]
+        q_batch_seqlen_shape = (total_q,)
+        lse_shape = (total_q, num_head)
+    page_size = v.shape[1] if page_table is not None else None
+    num_splits = config.num_splits
+    is_split_kv = num_splits > 1
+
+    if out is None:
+        out = torch.empty(*q_batch_seqlen_shape, num_head, head_dim_v, dtype=q.dtype, device=device)
+    lse = torch.empty(lse_shape, dtype=torch.float32, device=device) if return_lse else None
+    if is_split_kv:
+        out_partial = torch.empty(
+            num_splits,
+            *q_batch_seqlen_shape,
+            num_head,
+            head_dim_v,
+            dtype=torch.float32,
+            device=device,
+        )
+        # Combine reads the LSE partials seqlen-contiguous; the kernel takes (..., s, h).
+        lse_partial_shape = (
+            (batch_size, num_head, q.shape[1]) if cu_seqlens_q is None else (num_head, q.shape[0])
+        )
+        lse_partial = torch.empty(
+            num_splits, *lse_partial_shape, dtype=torch.float32, device=device
+        )
+        lse_partial_kernel = lse_partial.transpose(-1, -2)
+        o_kernel, lse_kernel = out_partial, lse_partial_kernel
+    else:
+        o_kernel, lse_kernel = out, lse
+
+    paged_kv_tma = (
+        None
+        if page_table is None
+        else (page_size % 64 == 0 if config.kb64 else page_size == config.tile_n)
+    )
+    rescale_threshold = 8.0
+    compile_key = (
+        # The kernel specializes on split-KV on or off, not on the split count: keying on
+        # the count would JIT-compile again for every new batch shape.
+        config._replace(num_splits=min(num_splits, 2)),
+        q.dtype,
+        head_dim,
+        head_dim_v,
+        num_head // num_head_kv,
+        num_head_kv,
+        causal,
+        paged_kv_tma,
+        page_size if not config.kb64 and page_table is not None else None,
+        tuple(
+            _layout_key(t)
+            for t in (
+                q,
+                qv,
+                k,
+                v,
+                o_kernel,
+                lse_kernel,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+            )
+        ),
+        device.index,
+    )
+    cache = _get_jit_cache("fwd_mla_1cta")
+    if compile_key not in cache:
+        qhead_per_kvhead = num_head // num_head_kv
+        common = dict(
+            is_causal=causal,
+            qhead_per_kvhead=qhead_per_kvhead,
+            nheads_kv=num_head_kv,
+            hdim=head_dim,
+            hdimv=head_dim_v,
+            use_clc_scheduler=config.use_clc_scheduler,
+            has_qk=True,
+            has_seqused_q=seqused_q is not None,
+            has_cu_seqlens_q=cu_seqlens_q is not None,
+            topk_length=0,
+            rescale_threshold=rescale_threshold,
+            is_topk_gather=False,
+            is_split_kv=is_split_kv,
+        )
+        if config.kb64:
+            fa_fwd = FlashAttentionMLAForward1CtaKb64Sm100(**common, paged_kv_tma=paged_kv_tma)
+        else:
+            fa_fwd = FlashAttentionMLAForward1CtaSm100(
+                **common,
+                pack_gqa=qhead_per_kvhead > 1,
+                page_size=page_size,
+                is_fp8=False,
+                s_ahead=False,
+            )
+        meta = [
+            to_cute_tensor(t, assumed_align=4, leading_dim=0) if t is not None else None
+            for t in (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
+        ]
+        page_table_tensor = (
+            to_cute_tensor(page_table, assumed_align=4, leading_dim=1)
+            if page_table is not None
+            else None
+        )
+        o_align = 32 if head_dim_v == 512 else 16
+        if is_split_kv:
+            lse_tensor = to_cute_tensor(
+                lse_kernel, assumed_align=4, leading_dim=lse_kernel.ndim - 2
+            )
+        else:
+            lse_tensor = to_cute_tensor(lse_kernel, assumed_align=4)
+        ptxas = fa_fwd.ptxas_options
+        options = "--enable-tvm-ffi" + (f" --ptxas-options '{ptxas}'" if ptxas else "")
+        cache[compile_key] = cute.compile(
+            fa_fwd,
+            to_cute_tensor(q),
+            to_cute_tensor(qv),
+            to_cute_tensor(k),
+            to_cute_tensor(v),
+            to_cute_tensor(o_kernel, assumed_align=o_align),
+            lse_tensor,
+            softmax_scale,
+            None,  # mP
+            None,  # mRowMax
+            *meta,
+            None,  # mIndexTopk
+            page_table_tensor,
+            None,  # descale_tensors
+            None,  # window_size_left
+            None,  # window_size_right
+            learnable_sink=None,
+            mOlo=None,
+            stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options=options,
+        )
+    cache[compile_key](
+        q,
+        qv,
+        k,
+        v,
+        o_kernel,
+        lse_kernel,
+        softmax_scale,
+        None,
+        None,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        None,
+        page_table,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    if is_split_kv:
+        lse_combine = None
+        if lse is not None:
+            # Combine writes a seqlen-contiguous LSE; stage it and copy back.
+            lse_combine = torch.empty(
+                lse.transpose(-1, -2).shape, dtype=lse.dtype, device=device
+            ).transpose(-1, -2)
+        _flash_attn_fwd_combine(
+            out_partial,
+            lse_partial.transpose(-1, -2),
+            out,
+            lse_combine,
+            cu_seqlens_q,
+            seqused_q,
+        )
+        if lse is not None:
+            lse.copy_(lse_combine)
+    return out, lse
