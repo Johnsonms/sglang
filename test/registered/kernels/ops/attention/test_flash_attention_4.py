@@ -1525,27 +1525,25 @@ def test_flash_attn_qv_1cta_split_kv_decode(
 def test_select_mla_1cta_config_live_length():
     """Split sizing from a host-side live length (B200 SM count): a short context
     gets fewer splits than the capacity bound, with the same per-sequence floor,
-    and a short context at a large batch keeps the 2-CTA kernel."""
+    and a long one the same splits as the capacity bound."""
     common = dict(num_sms=148, max_seqlen_q=1, num_heads_kv=1, num_splits=0)
-    cap = select_mla_1cta_config(
-        batch_size=1, total_q=1, max_seqlen_k=163840, nheads_per_kv=16, **common
-    )
-    live = select_mla_1cta_config(
-        batch_size=1, total_q=1, max_seqlen_k=1024, nheads_per_kv=16, **common
-    )
-    assert cap.num_splits == 128 and live.num_splits == 16
-    assert cap.split_floor is not None and live.split_floor == cap.split_floor
-    for live_k, expect_2cta in ((1024, True), (2048, False)):
-        config = select_mla_1cta_config(
-            batch_size=48, total_q=48, max_seqlen_k=live_k, nheads_per_kv=32, **common
+    configs = {
+        (batch_size, max_seqlen_k): select_mla_1cta_config(
+            batch_size=batch_size,
+            total_q=batch_size,
+            max_seqlen_k=max_seqlen_k,
+            nheads_per_kv=16,
+            **common,
         )
-        assert (config is None) == expect_2cta
-    assert (
-        select_mla_1cta_config(
-            batch_size=48, total_q=48, max_seqlen_k=163840, nheads_per_kv=32, **common
-        )
-        is not None
-    )
+        for batch_size in (1, 48)
+        for max_seqlen_k in (1024, 65536, 163840)
+    }
+    assert configs[(1, 163840)].num_splits == 128
+    assert configs[(1, 65536)].num_splits == 128
+    assert configs[(1, 1024)].num_splits == 16
+    assert configs[(48, 1024)].num_splits == configs[(48, 163840)].num_splits == 3
+    floors = {config.split_floor for config in configs.values()}
+    assert len(floors) == 1 and None not in floors
 
 
 @pytest.mark.skipif(

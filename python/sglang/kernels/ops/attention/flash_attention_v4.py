@@ -386,6 +386,7 @@ def flash_attn_varlen_func(
                 page_table=_maybe_contiguous(page_table),
                 out=out,
                 return_lse=return_softmax_lse,
+                max_seqlen_q=max_seqlen_q if isinstance(max_seqlen_q, int) else None,
             )
             return result if return_softmax_lse else result[0]
     q, qv, mla_head_padding = _pad_mla_q_heads(q, qv, v, pack_gqa)
