@@ -2050,6 +2050,14 @@ class TritonAttnBackend(AttentionBackend):
             return (o, lse) if return_lse else o
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+        if (
+            custom_mask is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # A model mask (Gemma 3/4 image spans) can grant keys after the
+            # query. With causal=True the kernel stops each query tile at its
+            # diagonal and never reads them; the mask already encodes causality.
+            causal = False
 
         # Normal mode: use original 2-stage kernel
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
