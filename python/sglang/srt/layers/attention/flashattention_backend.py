@@ -212,6 +212,8 @@ class FlashAttentionBackend(AttentionBackend):
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
+    # Set when FA4 kernels are loaded, so models can hand image masks to FA4.
+    fa4_image_masks = False
 
     def __init__(
         self,
@@ -339,6 +341,10 @@ class FlashAttentionBackend(AttentionBackend):
         self.fa3_upgrades_to_fa4 = (
             self.fa_impl_ver == 3 and not self.use_mla and model_head_dim > 256
         )
+        # Models that mark image tokens with image_token_ranges (Gemma 3).
+        self.model_uses_image_masks = getattr(
+            getattr(model_runner, "model", None), "uses_fa4_image_masks", False
+        )
         self._anchor_window_cache = {}
         self._anchor_first_layer = {}
         device_capability = get_device_capability()
@@ -459,8 +465,11 @@ class FlashAttentionBackend(AttentionBackend):
             self._get_scheduler_metadata = get_scheduler_metadata
             self._get_fa_runtime_policy = None
             self._fa_kernels = {3: (flash_attn_varlen_func, flash_attn_with_kvcache)}
-            if self.fa3_upgrades_to_fa4:
+            if self.fa3_upgrades_to_fa4 or self._fa3_wants_fa4_image_masks(
+                device_capability
+            ):
                 self._fa_kernels[4] = _load_fa4_kernels(device_capability)[:2]
+                self.fa4_image_masks = True
         elif self.fa_impl_ver == 4:
             flash_attn_varlen_func, flash_attn_with_kvcache, policy = _load_fa4_kernels(
                 device_capability
@@ -468,8 +477,20 @@ class FlashAttentionBackend(AttentionBackend):
             self._get_fa_runtime_policy = policy
             self._get_scheduler_metadata = None
             self._fa_kernels = {4: (flash_attn_varlen_func, flash_attn_with_kvcache)}
+            self.fa4_image_masks = True
         else:
             raise ValueError(f"Invalid version: {self.fa_impl_ver=}")
+
+    def _fa3_wants_fa4_image_masks(self, device_capability) -> bool:
+        # Image-block masks exist only in FA4, so on fa3 a model's image
+        # prefills go there (_ver_for(needs_fa4=True)). That needs SM90+ and a
+        # KV cache dtype FA4 reads; otherwise the model keeps its fallback.
+        return (
+            not self.use_mla
+            and device_capability[0] >= 9
+            and self.model_uses_image_masks
+            and (self.kv_cache_dtype == torch.bfloat16 or self.fa4_casts_fp8_kv)
+        )
 
     # Every kernel call goes through these two with the layer's version from
     # _ver_for; a subclass swaps the FA build in self._fa_kernels.

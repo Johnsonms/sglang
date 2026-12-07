@@ -450,6 +450,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._fa4_prefill = getattr(
             prefill_attn_backend, "fa_impl_ver", None
         ) == 4 or getattr(prefill_attn_backend, "fa3_upgrades_to_fa4", False)
+        self._fa4_prefill |= getattr(prefill_attn_backend, "fa4_image_masks", False)
         # --- model flags ----------------------------------------------
         self.quant_config = getattr(model_runner.model, "quant_config", None)
         self.is_multimodal = model_runner.model_config.is_multimodal
