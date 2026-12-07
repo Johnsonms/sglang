@@ -256,12 +256,26 @@ def flash_attn_mla_1cta_fwd(
     # TMA pages: the load warp bounds the V loads of a sequence's last, partially used page by a
     # per-CTA copy of the V descriptor, so the rows past seqused_k (stale, possibly NaN) arrive
     # zero-filled. A tile holds at least one token's rows of one KV head, so ceil(heads per KV
-    # head / 64) tiles per token bound the grid; persistent (CLC) grids are at most 2 x num_sms.
+    # head / 64) tiles per token bound the grid. With varlen Q (cu_seqlens_q / seqused_q) the
+    # varlen scheduler also pads every batch entry by up to one tile, empty entries included
+    # (grid_x <= rows // T + c * batch per scheduled head, c <= 2). Persistent (CLC) grids are
+    # at most 2 x num_sms.
     tensormap_workspace = None
     if paged_kv_tma:
         n_q_tokens = q.shape[0] if cu_seqlens_q is not None else q.shape[0] * q.shape[1]
-        tiles_per_token = (num_head // num_head_kv + 63) // 64
-        n_tiles = n_q_tokens * num_head_kv * tiles_per_token * num_splits
+        qhead_per_kvhead = num_head // num_head_kv
+        tiles_per_token = (qhead_per_kvhead + 63) // 64
+        n_batch_pad = (
+            2 * (cu_seqlens_q.shape[0] - 1) + 1
+            if cu_seqlens_q is not None
+            else 2 * q.shape[0] + 1
+            if seqused_q is not None
+            else 0
+        )
+        heads_sched = num_head_kv if qhead_per_kvhead > 1 else num_head
+        n_tiles = (
+            n_q_tokens * num_head_kv * tiles_per_token + n_batch_pad * heads_sched
+        ) * num_splits
         n_ctas = max(2 * n_tiles, 2 * get_num_sms(device.index)) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=device)
     compile_key = (
