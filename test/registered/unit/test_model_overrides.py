@@ -1651,13 +1651,19 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
                 )
 
     def test_head_dims_neither_serves_fall_back_to_triton(self):
-        # fa4 on SM100 takes 8..128 in steps of 8 (plus 192/128 and 256/256).
+        # fa4 on SM100 takes 8..128 in steps of 8 (plus 192/128) on a paged cache.
         cases = {"above 128": 160, "not a multiple of 8": 76}
         for label, head_dim in cases.items():
             with self.subTest(label):
                 self.assertEqual(
                     self._default(_sm100_head_dim_model_config(head_dim)), "triton"
                 )
+
+    def test_head_dim_256_without_trtllm_kernels_falls_back_to_triton(self):
+        # FA4's SM100 head_dim 256 kernel takes no seqused_k, so it cannot run
+        # the paged KV cache: picking fa4 here crashed at CUDA-graph capture.
+        config = _sm100_head_dim_model_config(256, swa_head_dim=80)
+        self.assertEqual(self._default(config), "triton")
 
     def test_swa_layer_head_dims_are_checked_and_logged(self):
         with self.assertLogs(base_module.logger.name, level="INFO") as logs:

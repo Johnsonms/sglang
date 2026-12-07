@@ -357,13 +357,32 @@ def trtllm_gen_mha_serves_head_dims(model_config) -> bool:
     )
 
 
+# The vendored FA4 runs (256, 256) on SM100/SM110 through a dedicated kernel that
+# takes no per-request KV lengths (seqused_k), and the FA backend passes them on
+# every paged-KV call, so that head dim serves neither prefill nor decode.
+_FA4_SM100_UNSERVED_PAGED_HEAD_DIMS = ((256, 256),)
+
+
+def fa4_sm100_unserved_paged_head_dims(model_config) -> list:
+    """(head_dim, v_head_dim) pairs of the model that FA4 on SM100/SM110 accepts
+    in _validate_head_dims but cannot run on a paged KV cache."""
+    return sorted(
+        {
+            pair
+            for pair in _attn_head_dim_pairs(model_config)
+            if pair in _FA4_SM100_UNSERVED_PAGED_HEAD_DIMS
+        }
+    )
+
+
 def fa4_sm100_serves_head_dims(model_config) -> bool:
     """Mirrors the SM100 rule in flash_attn/cute/interface.py:_validate_head_dims
-    for 16-bit K/V: 8..128 in steps of 8, or the (192, 128) and (256, 256) kernels.
+    for 16-bit K/V: 8..128 in steps of 8, or the (192, 128) kernel. The (256, 256)
+    kernel is left out: it cannot run on the paged KV cache.
     """
     return all(
         (8 <= qk <= 128 and 8 <= vo <= 128 and qk % 8 == 0 and vo % 8 == 0)
-        or (qk, vo) in ((192, 128), (256, 256))
+        or (qk, vo) == (192, 128)
         for qk, vo in _attn_head_dim_pairs(model_config)
     )
 

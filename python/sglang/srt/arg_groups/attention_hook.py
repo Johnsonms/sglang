@@ -9,6 +9,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    fa4_sm100_unserved_paged_head_dims,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
@@ -109,6 +110,41 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         raise ValueError(
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
         )
+
+
+def _check_fa4_sm100_head_dims(server_args: Any, model_config: Any) -> None:
+    """Refuse an fa4 phase whose head dims FA4 cannot run on the paged KV cache.
+
+    Without this, the server loads the weights and then fails in CUDA-graph
+    capture or on the first request with an assertion from inside the kernel.
+    """
+    view = resolved_view(server_args)
+    prefill_backend, decode_backend = attention_backends_of(view)
+    if (
+        "fa4" not in (prefill_backend, decode_backend)
+        or not get_platform().is_sm100_or_sm110
+        or use_mla_backend(server_args)
+        # Routed to the Triton backend by the fa4 registry entry.
+        or "DiffusionGemmaForBlockDiffusion"
+        in (model_config.hf_config.architectures or ())
+    ):
+        return
+    unserved = fa4_sm100_unserved_paged_head_dims(model_config)
+    if not unserved:
+        return
+    phases = " and ".join(
+        phase
+        for phase, backend in (("prefill", prefill_backend), ("decode", decode_backend))
+        if backend == "fa4"
+    )
+    raise ValueError(
+        f"FA4 is set as the {phases} attention backend, but on SM100/SM110 it has "
+        f"no paged-KV kernel for (head_dim, v_head_dim) "
+        f"{', '.join(map(str, unserved))}: its head_dim 256 kernel does not take "
+        "per-request KV lengths (seqused_k). Leave the attention backend unset to "
+        "use the default (trtllm_mha on SM100), or choose another backend such as "
+        "triton."
+    )
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -246,6 +282,7 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)
+    _check_fa4_sm100_head_dims(server_args, model_config)
 
     # AMD platforms backends
     if resolved_view(server_args).attention_backend == "aiter":

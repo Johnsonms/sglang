@@ -2544,6 +2544,55 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestFa4Sm100HeadDim256Refusal(CustomTestCase):
+    """FA4 on SM100 has no paged-KV kernel at head_dim 256 (its dedicated
+    kernel takes no seqused_k). An fa4 phase on such a model used to load the
+    weights and then die in CUDA-graph capture; it is refused at startup."""
+
+    def _args(self, head_dim, swa_head_dim, **backends):
+        args = ServerArgs(model_path="dummy")
+        args.attention_backend = backends.get("attention_backend")
+        args.prefill_attention_backend = backends.get("prefill")
+        args.decode_attention_backend = backends.get("decode")
+        model_config = MagicMock()
+        model_config.attention_arch = AttentionArch.MHA
+        model_config.hf_config.architectures = ["Gemma4ForConditionalGeneration"]
+        model_config.head_dim = model_config.v_head_dim = head_dim
+        model_config.swa_head_dim = model_config.swa_v_head_dim = swa_head_dim
+        args._model_config = model_config
+        return args
+
+    @override_platform(is_sm100=True, is_sm100_or_sm110=True)
+    def test_fa4_phase_on_head_dim_256_is_refused(self):
+        cases = {
+            "both phases": (dict(attention_backend="fa4"), "prefill and decode"),
+            "prefill only": (
+                dict(attention_backend="trtllm_mha", prefill="fa4"),
+                "prefill attention",
+            ),
+            "decode only": (
+                dict(attention_backend="trtllm_mha", decode="fa4"),
+                "decode attention",
+            ),
+        }
+        for label, (backends, phases) in cases.items():
+            with self.subTest(label):
+                args = self._args(512, 256, **backends)
+                with self.assertRaisesRegex(ValueError, rf"{phases}.*\(256, 256\)"):
+                    handle_attention_backend_compatibility(args)
+
+    @override_platform(is_sm100=True, is_sm100_or_sm110=True)
+    def test_head_dim_256_without_fa4_and_fa4_without_head_dim_256_pass(self):
+        for label, args in {
+            "trtllm_mha at head_dim 256": self._args(
+                512, 256, attention_backend="trtllm_mha"
+            ),
+            "fa4 at head_dim 128": self._args(128, 128, attention_backend="fa4"),
+        }.items():
+            with self.subTest(label):
+                handle_attention_backend_compatibility(args)
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
