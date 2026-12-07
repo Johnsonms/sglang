@@ -29,6 +29,10 @@ from sglang.kernels.ops.attention.flash_attn.cute.interface import (
     _shear_bias_empty,
     _shear_bias_workspace,
 )
+from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta_forward import (
+    get_num_sms,
+    select_mla_1cta_config,
+)
 from sglang.kernels.ops.attention.flash_attn.cute.testing import (
     construct_chunk_mask,
     construct_local_mask,
@@ -1328,12 +1332,11 @@ def test_flash_attn_varlen_qv_deepseek_absorbed(
     (flash_attn_with_kvcache) share this qv-threaded path.
 
     The (20, 1, 0) case is the GLM-4.7-Flash TP1 shape: a 20:1 head ratio is
-    incompatible with the MLA kernel's 128-row cluster tile, so the SGLang
-    wrapper must pad each KV group to 32 q heads and crop the output, and must
-    coerce num_splits=0 (the production non-deterministic decode default) to 1
-    because FA4 MLA has no split-KV. Without the wrapper fix this case dies on
-    "split kv not supported with qv" (num_splits=0) or the cluster_tile_m ratio
-    assert in flash_fwd_mla_sm100.py (num_splits=1).
+    incompatible with the 2-CTA MLA kernel's 128-row cluster tile. With
+    num_splits=0 (the production non-deterministic default) the wrapper routes
+    it to the 1-CTA split-KV kernel, which packs any head ratio; with
+    num_splits=1 it pads each KV group to 32 q heads for the 2-CTA kernel and
+    crops the output.
     """
     device = "cuda"
     dtype = torch.bfloat16
@@ -1365,6 +1368,7 @@ def test_flash_attn_varlen_qv_deepseek_absorbed(
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=None,  # KV comes from the paged cache via seqused_k
         seqused_k=cache_seqlens,
+        max_seqlen_q=seqlen_q,  # the split choice depends on it, as in production
         page_table=page_table,
         causal=True,
         num_splits=num_splits,
@@ -1441,6 +1445,81 @@ def test_flash_attn_varlen_qv_deepseek_absorbed(
     assert (out - out_ref).abs().mean().item() <= 1.5 * (
         out_pt - out_ref
     ).abs().mean().item()
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+@pytest.mark.parametrize("page_size", [1, 64, 128])
+@pytest.mark.parametrize("nheads", [16, 64, 128])
+@pytest.mark.parametrize(
+    "batch_size,seqlen_k,num_splits",
+    [(1, 8192, 0), (8, 2048, 0), (3, 300, 3), (2, 1000, 7)],
+)
+def test_flash_attn_qv_1cta_split_kv_decode(
+    page_size, nheads, batch_size, seqlen_k, num_splits
+):
+    """Absorbed-MLA decode on the 1-CTA split-KV kernel (num_splits 0 or > 1),
+    as the fa4 backend calls it: one KV head, a page table wider than the
+    sequences, per-request lengths; checked against an fp32 reference."""
+    device, dtype = "cuda", torch.bfloat16
+    torch.random.manual_seed(nheads + seqlen_k + page_size)
+    d, dv = 64, 512
+    _, _, page_table, k_cache_paged, v_cache_paged, _ = _generate_block_kvcache(
+        seqlen_k, page_size, batch_size, 1, d, dv, device, dtype, dtype
+    )
+    cache_seqlens = torch.randint(
+        1, seqlen_k + 1, (batch_size,), dtype=torch.int32, device=device
+    )
+    cache_seqlens[0] = seqlen_k
+    config = select_mla_1cta_config(
+        num_sms=get_num_sms(torch.cuda.current_device()),
+        batch_size=batch_size,
+        total_q=batch_size,
+        max_seqlen_q=1,
+        max_seqlen_k=page_table.shape[1] * page_size,
+        num_heads_kv=1,
+        nheads_per_kv=nheads,
+        num_splits=num_splits,
+    )
+    assert config is not None and config.num_splits > 1
+
+    q = torch.randn(batch_size, nheads, d, device=device, dtype=dtype)
+    qv = torch.randn(batch_size, nheads, dv, device=device, dtype=dtype)
+    out, lse = flash_attn_with_kvcache(
+        q=q,
+        k_cache=k_cache_paged,
+        v_cache=v_cache_paged,
+        qv=qv,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        causal=True,
+        num_splits=num_splits,
+        return_softmax_lse=True,
+        ver=4,
+    )
+    scale = 1.0 / math.sqrt(d + dv)
+    for b in range(batch_size):
+        rows = (
+            page_table[b].long()[:, None] * page_size
+            + torch.arange(page_size, device=device)
+        ).flatten()[: cache_seqlens[b]]
+        k = k_cache_paged.flatten(0, 1)[rows, 0].float()
+        v = v_cache_paged.flatten(0, 1)[rows, 0].float()
+        scores = (q[b].float() @ k.T + qv[b].float() @ v.T) * scale
+        torch.testing.assert_close(
+            lse[b], torch.logsumexp(scores, dim=-1), rtol=1e-4, atol=1e-4
+        )
+        probs = torch.softmax(scores, dim=-1)
+        out_ref = probs @ v
+        # The error of bf16 P and a bf16 output, which any bf16 kernel has.
+        out_pt = (probs.to(dtype).float() @ v).to(dtype).float()
+        err, pt_err = (out[b].float() - out_ref).abs(), (out_pt - out_ref).abs()
+        assert err.max().item() <= 2 * pt_err.max().item() + 1e-5
+        assert err.mean().item() <= 2 * pt_err.mean().item()
 
 
 @pytest.mark.skipif(

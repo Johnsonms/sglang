@@ -12,6 +12,12 @@ try:
     from sglang.kernels.ops.attention.flash_attn.cute import (
         flash_attn_varlen_func as _flash_attn_varlen_func,
     )
+    from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta_forward import (
+        Mla1CtaConfig,
+        flash_attn_mla_1cta_fwd,
+        get_num_sms,
+        select_mla_1cta_config,
+    )
 except Exception as _e:  # pragma: no cover
     _flash_attn_varlen_func = None
     _flash_attn_import_error = _e
@@ -122,6 +128,15 @@ def flash_attn_gqa_512(
 @cache
 def _uses_dedicated_hd256_kernel() -> bool:
     # Mirrors use_dedicated_hd256_kernel in flash_attn/cute/interface.py.
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _get_device_arch,
+    )
+
+    return _get_device_arch() // 10 in (10, 11)
+
+
+@cache
+def _is_sm100_family() -> bool:
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
         _get_device_arch,
     )
@@ -370,6 +385,62 @@ def _unpad_mla_result(result, head_padding):
     return out, lse
 
 
+def _select_mla_1cta_config(
+    *,
+    q,
+    k,
+    v,
+    qv,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    page_table,
+    num_splits,
+    pack_gqa,
+    unsupported,
+    window_size,
+) -> Optional[Mla1CtaConfig]:
+    """1-CTA (split-KV) config for a 16-bit absorbed-MLA call on SM100/SM110, or None."""
+    if (
+        not _is_sm100_family()
+        or q is None
+        or k is None
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or not q.dtype == k.dtype == v.dtype == qv.dtype
+        or q.shape[-1] != 64
+        or qv.shape[-1] != 512
+        or cu_seqlens_k is not None
+        or pack_gqa is False
+        or window_size not in ((-1, -1), (None, None))
+        or any(t is not None for t in unsupported)
+    ):
+        return None
+    num_heads_kv = v.shape[-2]
+    if cu_seqlens_q is None:
+        batch_size, seqlen_q = q.shape[:2]
+        total_q = batch_size * seqlen_q
+    else:
+        batch_size = cu_seqlens_q.shape[0] - 1
+        total_q = q.shape[0]
+        seqlen_q = total_q
+    if isinstance(max_seqlen_q, int):
+        seqlen_q = max_seqlen_q
+    # The split count is sized for the KV capacity: the page-table row, or the dense K length.
+    max_seqlen_k = (
+        page_table.shape[1] * v.shape[1] if page_table is not None else v.shape[-3]
+    )
+    return select_mla_1cta_config(
+        num_sms=get_num_sms(q.device.index),
+        batch_size=batch_size,
+        total_q=total_q,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        num_heads_kv=num_heads_kv,
+        nheads_per_kv=qv.shape[-2] // num_heads_kv,
+        num_splits=num_splits,
+    )
+
+
 @debug_kernel_api
 def flash_attn_varlen_func(
     q: torch.Tensor,
@@ -522,9 +593,59 @@ def flash_attn_varlen_func(
         # TODO: Remove this workaround after the FA4 in current environment includes
         # https://github.com/Dao-AILab/flash-attention/pull/2670 (flash-attn-4 >= 4.0.0b20).
         q, k, v = [t.contiguous() for t in (q, k, v)]
+    if qv is not None and num_splits != 1:
+        mla_1cta_config = _select_mla_1cta_config(
+            q=q,
+            k=k,
+            v=v,
+            qv=qv,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            page_table=page_table,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            unsupported=(
+                softcap or None,  # 0.0 means no softcap
+                learnable_sink,
+                sinks,
+                score_mod,
+                mask_mod,
+                aux_tensors,
+                q_descale,
+                k_descale,
+                v_descale,
+                sfq,
+                sfk,
+                sfv,
+                rel_bias,
+            ),
+            window_size=window_size,
+        )
+        if mla_1cta_config is not None:
+            result = flash_attn_mla_1cta_fwd(
+                q,
+                k,
+                v,
+                qv,
+                mla_1cta_config,
+                softmax_scale=(
+                    softmax_scale
+                    if softmax_scale is not None
+                    else (q.shape[-1] + qv.shape[-1]) ** -0.5
+                ),
+                causal=causal,
+                cu_seqlens_q=_maybe_contiguous(cu_seqlens_q),
+                seqused_q=_maybe_contiguous(seqused_q),
+                seqused_k=_maybe_contiguous(seqused_k),
+                page_table=_maybe_contiguous(page_table),
+                out=out,
+                return_lse=return_softmax_lse,
+            )
+            return result if return_softmax_lse else result[0]
     q, qv, mla_head_padding = _pad_mla_q_heads(q, qv, v, pack_gqa)
     if qv is not None and num_splits < 1:
-        # FA4 MLA does not implement split-KV; auto mode must use one split.
+        # The 2-CTA MLA kernel has no split-KV; auto mode must use one split.
         num_splits = 1
     cu_seqlens_q, cu_seqlens_k = [
         _maybe_contiguous(t) for t in (cu_seqlens_q, cu_seqlens_k)
