@@ -1576,6 +1576,122 @@ def test_flash_attn_hd256_noncontiguous_inputs(strided_input):
     assert torch.equal(lse, lse_dense)
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 10,
+    reason="The FA4 FP8 Q/K/V path runs on SM100 only.",
+)
+@pytest.mark.parametrize("q_len", [1, 96])
+def test_flash_attn_fp8_paged_kv_descales_without_q_descale(q_len):
+    """FP8 Q/K/V against a paged cache with k/v descales and no q_descale, as the
+    FA backend calls it. The kernel's descale tuple was rebuilt positionally, so
+    a missing q_descale shifted k_descale into the Q slot and dropped v_descale."""
+    torch.manual_seed(0)
+    batch, q_heads, kv_heads, d, page_size, seqlen = 3, 16, 4, 128, 128, 700
+    pages = (seqlen + page_size - 1) // page_size
+    cache_shape = (batch * pages, page_size, kv_heads, d)
+    k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+    v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+    page_table = torch.randperm(batch * pages, device="cuda", dtype=torch.int32)
+    page_table = page_table.view(batch, pages)
+    q = (torch.randn(batch * q_len, q_heads, d, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    cu_seqlens_q = torch.arange(
+        0, (batch + 1) * q_len, q_len, device="cuda", dtype=torch.int32
+    )
+    cache_seqlens = torch.full((batch,), seqlen, device="cuda", dtype=torch.int32)
+    # Distinct per (request, kv head), so a descale in the wrong slot fails.
+    k_descale = torch.rand(batch, kv_heads, device="cuda") * 0.5 + 0.25
+    v_descale = torch.rand(batch, kv_heads, device="cuda") * 1.5 + 0.5
+
+    out = flash_attn_with_kvcache_v4(
+        q,
+        k_cache,
+        v_cache,
+        cache_seqlens=cache_seqlens,
+        page_table=page_table,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=q_len,
+        causal=True,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    group = q_heads // kv_heads
+    for b in range(batch):
+        k = k_cache[page_table[b].long()].reshape(-1, kv_heads, d)[:seqlen].float()
+        v = v_cache[page_table[b].long()].reshape(-1, kv_heads, d)[:seqlen].float()
+        k = (k * k_descale[b][None, :, None]).repeat_interleave(group, 1)
+        v = (v * v_descale[b][None, :, None]).repeat_interleave(group, 1)
+        qb = q[b * q_len : (b + 1) * q_len].float()
+        scores = torch.einsum("qhd,khd->hqk", qb, k) / math.sqrt(d)
+        rows = seqlen - q_len + torch.arange(q_len, device="cuda")
+        mask = torch.arange(seqlen, device="cuda")[None, :] > rows[:, None]
+        scores.masked_fill_(mask[None], -torch.inf)
+        ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
+        err = (out[b * q_len : (b + 1) * q_len].float() - ref).abs().mean()
+        # FP8 rounding of P leaves ~7% mean error here; a misplaced descale >100%.
+        assert err < 0.2 * ref.abs().mean(), (b, err.item(), ref.abs().mean().item())
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 10,
+    reason="The FA4 FP8 Q/K/V path runs on SM100 only.",
+)
+@pytest.mark.parametrize("q_len", [1, 128])
+def test_flash_attn_fp8_paged_kv_peaked_softmax_accuracy(q_len):
+    """FP8 e4m3 P must not saturate. P is scaled by 2^max_offset before its FP8
+    convert and the online row max may lag by the rescale threshold, so with
+    max_offset 8 the largest probabilities of a peaked softmax clipped at 448
+    and the relative error grew past 0.2 with the KV length."""
+    torch.manual_seed(0)
+    batch, q_heads, kv_heads, d, page_size, seqlen = 3, 16, 4, 128, 128, 4096
+    pages = seqlen // page_size
+    cache_shape = (batch * pages, page_size, kv_heads, d)
+    k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+    v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+    page_table = torch.randperm(batch * pages, device="cuda", dtype=torch.int32)
+    page_table = page_table.view(batch, pages)
+    q = (torch.randn(batch * q_len, q_heads, d, device="cuda") * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    cu_seqlens_q = torch.arange(
+        0, (batch + 1) * q_len, q_len, device="cuda", dtype=torch.int32
+    )
+    ones = torch.ones(batch, kv_heads, device="cuda")
+
+    out = flash_attn_with_kvcache_v4(
+        q,
+        k_cache,
+        v_cache,
+        cache_seqlens=torch.full((batch,), seqlen, device="cuda", dtype=torch.int32),
+        page_table=page_table,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=q_len,
+        causal=True,
+        q_descale=ones,
+        k_descale=ones,
+        v_descale=ones,
+    )
+
+    group = q_heads // kv_heads
+    err_sq = ref_sq = 0.0
+    for b in range(batch):
+        k = k_cache[page_table[b].long()].reshape(-1, kv_heads, d).float()
+        v = v_cache[page_table[b].long()].reshape(-1, kv_heads, d).float()
+        k, v = k.repeat_interleave(group, 1), v.repeat_interleave(group, 1)
+        qb = q[b * q_len : (b + 1) * q_len].float()
+        scores = torch.einsum("qhd,khd->hqk", qb, k) / math.sqrt(d)
+        rows = seqlen - q_len + torch.arange(q_len, device="cuda")
+        mask = torch.arange(seqlen, device="cuda")[None, :] > rows[:, None]
+        scores.masked_fill_(mask[None], -torch.inf)
+        ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
+        err_sq += (out[b * q_len : (b + 1) * q_len].float() - ref).pow(2).sum()
+        ref_sq += ref.pow(2).sum()
+    # ~0.02 with an unsaturated P; 0.24-0.36 when the largest P clip.
+    assert (err_sq / ref_sq).sqrt() < 0.05
+
+
 def _gemma4_fp8_kv_inputs(lengths, q_len, page_size, seed, dim=512):
     """Gemma-4 shapes on an fp8 cache: 32 q heads with 4 kv heads at hd 512
     (full attention) or 16 kv heads at hd 256 (sliding window)."""
