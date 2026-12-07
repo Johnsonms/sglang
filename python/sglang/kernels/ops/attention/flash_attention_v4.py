@@ -394,6 +394,7 @@ def _select_mla_1cta_config(
     cu_seqlens_q,
     cu_seqlens_k,
     max_seqlen_q,
+    max_seqlen_k,
     page_table,
     num_splits,
     pack_gqa,
@@ -425,10 +426,16 @@ def _select_mla_1cta_config(
         seqlen_q = total_q
     if isinstance(max_seqlen_q, int):
         seqlen_q = max_seqlen_q
-    # The split count is sized for the KV capacity: the page-table row, or the dense K length.
-    max_seqlen_k = (
+    # Size the splits for the longest live sequence when the caller knows it (a host-side int,
+    # e.g. the eager decode batch); otherwise, as under CUDA graphs, for the KV capacity: the
+    # page-table row, or the dense K length.
+    capacity_k = (
         page_table.shape[1] * v.shape[1] if page_table is not None else v.shape[-3]
     )
+    if isinstance(max_seqlen_k, int) and max_seqlen_k > 0:
+        max_seqlen_k = min(max_seqlen_k, capacity_k)
+    else:
+        max_seqlen_k = capacity_k
     return select_mla_1cta_config(
         num_sms=get_num_sms(q.device.index),
         batch_size=batch_size,
@@ -484,6 +491,9 @@ def flash_attn_varlen_func(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    # Host-side bound on the longest live KV length. Only sizes the split-KV of the 1-CTA
+    # absorbed-MLA kernel (default: max_seqlen_k, else the KV capacity); other kernels never see it.
+    mla_split_max_seqlen_k: Optional[int] = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -602,6 +612,11 @@ def flash_attn_varlen_func(
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=(
+                mla_split_max_seqlen_k
+                if mla_split_max_seqlen_k is not None
+                else max_seqlen_k
+            ),
             page_table=page_table,
             num_splits=num_splits,
             pack_gqa=pack_gqa,
@@ -741,6 +756,8 @@ def flash_attn_with_kvcache(
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k_new: Optional[torch.Tensor] = None,
     max_seqlen_q: Optional[int] = None,
+    # Host-side bound on max(cache_seqlens); sizes the absorbed-MLA split-KV only.
+    max_seqlen_k: Optional[int] = None,
     rotary_seqlens: Optional[torch.Tensor] = None,
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
@@ -790,6 +807,7 @@ def flash_attn_with_kvcache(
         cu_seqlens_q=cu_seqlens_q,
         seqused_k=cache_seqlens,
         max_seqlen_q=max_seqlen_q,
+        mla_split_max_seqlen_k=max_seqlen_k,
         page_table=page_table,
         softmax_scale=softmax_scale,
         causal=causal,

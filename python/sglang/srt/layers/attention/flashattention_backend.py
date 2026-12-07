@@ -2872,6 +2872,16 @@ class FlashAttentionBackend(AttentionBackend):
                 q_nope = q_all[:, :, : layer.v_head_dim]
                 q_rope = q_all[:, :, layer.v_head_dim :]
             max_seqlen_q = metadata.max_seq_len_q
+            mla_kwargs = {}
+            if (
+                ver == 4
+                and not self._decode_uses_static_max_seqlen_k
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Eager decode: the host-side live max_seq_len_k sizes the absorbed-MLA
+                # split-KV. A captured graph keeps the page-table capacity bound instead
+                # (its capture-time lengths are placeholders).
+                mla_kwargs["max_seqlen_k"] = metadata.max_seq_len_k
             result = self.flash_attn_with_kvcache(
                 q=q_rope,
                 k_cache=k_rope_cache,
@@ -2889,6 +2899,7 @@ class FlashAttentionBackend(AttentionBackend):
                 v_descale=fa_v_descale,
                 return_softmax_lse=use_cascade_attn,  # softmax_lse is needed for merge states
                 num_splits=num_splits,
+                **mla_kwargs,
                 ver=ver,
             )
             if use_cascade_attn:
