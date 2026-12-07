@@ -207,7 +207,22 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
     ):
         """Prepare attention masks for multimodal inputs."""
         backend = get_attn_backend()
-        if isinstance(backend, TritonAttnBackend):
+        prefill_backend = getattr(backend, "prefill_backend", backend)
+        if not hasattr(prefill_backend, "forward_metadata"):
+            prefill_backend = backend
+        if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
+            prefill_backend, "supports_image_token_ranges", False
+        ):
+            # Per-token inclusive image ranges (-1 for text) instead of a dense
+            # Q x KV mask: FA4 reads them in a mask_mod, trtllm_mha turns them
+            # into per-token K/V windows. Gemma 3 makes every layer, sliding and
+            # global, bidirectional within an image.
+            ranges = self._build_image_token_ranges(forward_batch)
+            if ranges is not None:
+                prefill_backend.forward_metadata.image_token_ranges = ranges.to(
+                    input_ids.device, non_blocking=True
+                )
+        elif isinstance(backend, TritonAttnBackend):
             assert forward_batch.forward_mode == ForwardMode.EXTEND
             bidirectional_attn_masks_list = []
             bidirectional_attn_mask_indptr = torch.zeros(
@@ -270,6 +285,32 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                 backend.bidirectional_block_ids = self._build_xpu_image_block_ids(
                     forward_batch=forward_batch, device=input_ids.device
                 )
+
+    @staticmethod
+    def _build_image_token_ranges(forward_batch: ForwardBatch):
+        # Absolute [begin, end] of the image each extend token belongs to, or
+        # None when no whole image lies in this extend (keeps causal pruning).
+        # Images split across a chunk or cached-prefix boundary stay causal,
+        # as on Triton.
+        lengths = forward_batch.extend_seq_lens_cpu
+        prefixes = forward_batch.extend_prefix_lens_cpu
+        ranges = torch.full((sum(lengths), 2), -1, dtype=torch.int32)
+        offset = 0
+        has_image = False
+        for i, (length, prefix) in enumerate(zip(lengths, prefixes)):
+            mm_inputs = forward_batch.mm_inputs[i]
+            if mm_inputs is not None:
+                for mm_item in mm_inputs.mm_items:
+                    if not mm_item.is_image():
+                        continue
+                    for begin, end in mm_item.offsets:
+                        if begin >= prefix and end < prefix + length:
+                            ranges[
+                                offset + begin - prefix : offset + end + 1 - prefix
+                            ] = torch.tensor([begin, end], dtype=torch.int32)
+                            has_image = True
+            offset += length
+        return ranges if has_image else None
 
     @staticmethod
     def _build_xpu_image_block_ids(forward_batch: ForwardBatch, device):
@@ -388,7 +429,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         else:
             llm_input_ids = input_ids
 
-        # NOTE: As described in https://huggingface.co/blog/gemma3#multimodality, in the prefill stage of Gemma-3, image tokens use bidirectional attention. Currently, only the TritonAttnBackend supports bidirectional attention; other backends have not yet implemented this. Bidirectional attention is incompatible with CUDA Graph and chunked prefill.
+        # NOTE: As described in https://huggingface.co/blog/gemma3#multimodality, in the prefill stage of Gemma-3, image tokens use bidirectional attention. The Triton, FA4, trtllm_mha and XPU backends apply it; other backends keep image tokens causal. Bidirectional attention is incompatible with CUDA Graph and chunked prefill.
         if (
             forward_batch.forward_mode
             == ForwardMode.EXTEND  # only Extend mode is supported for now
