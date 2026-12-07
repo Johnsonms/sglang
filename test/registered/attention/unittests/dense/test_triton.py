@@ -2,11 +2,14 @@ import unittest
 
 import torch
 
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
+    build_dense_attention_fixture,
+    dense_attention_reference_with_custom_mask,
     make_dense_cases,
     run_dense_attention_case,
 )
@@ -33,6 +36,21 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=37, stage="base-b", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=25, suite="base-b-test-1-gpu-large-amd")
+
+
+def _image_block_masks(case, image_spans, device):
+    """Per-request [extend, prefix + extend] masks built like gemma3_mm: causal,
+    plus full attention inside each ``(begin, end)`` span (inclusive, absolute)."""
+    masks = []
+    for prefix_len, extend_len, (begin, end) in zip(
+        case.prefix_lens, case.input_lens, image_spans
+    ):
+        mask = torch.ones(
+            extend_len, prefix_len + extend_len, dtype=torch.bool, device=device
+        ).tril(diagonal=prefix_len)
+        mask[begin - prefix_len : end + 1 - prefix_len, begin : end + 1] = True
+        masks.append(mask)
+    return masks
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
@@ -357,6 +375,76 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
                     continue
                 with self.subTest(case=case.name, layout=layout):
                     run_dense_attention_case(self, case, loc_layout=layout)
+
+    # Extends longer than any Triton BLOCK_M (16..128), with image spans that
+    # cross query-tile boundaries; the second request also has a cached prefix.
+    MODEL_MASK_EXTEND_CASES = (
+        (
+            DenseAttentionCase(
+                name="model_mask_image_span_crosses_query_tiles",
+                backend="triton",
+                forward_mode=ForwardMode.EXTEND,
+                num_heads=4,
+                num_kv_heads=2,
+                page_size=16,
+                prefix_lens=(0, 24),
+                extend_lens=(200, 160),
+            ),
+            ((5, 180), (40, 170)),
+        ),
+        (
+            DenseAttentionCase(
+                name="model_mask_image_span_sliding_window",
+                backend="triton",
+                forward_mode=ForwardMode.EXTEND,
+                num_heads=4,
+                num_kv_heads=2,
+                page_size=16,
+                prefix_lens=(0,),
+                extend_lens=(200,),
+                sliding_window_size=192,
+            ),
+            ((5, 180),),
+        ),
+    )
+
+    def test_model_mask_extend_cases(self):
+        """A model-supplied extend mask (Gemma 3/4 image spans) must let a query
+        read every key it grants, including same-image keys after the query
+        that lie in later query tiles."""
+        for case, image_spans in self.MODEL_MASK_EXTEND_CASES:
+            with self.subTest(case=case.name):
+                with torch.no_grad():
+                    fixture = build_dense_attention_fixture(
+                        self, case, max_context_len=256
+                    )
+                masks = _image_block_masks(case, image_spans, fixture.runner.device)
+                mask_indptr = torch.zeros(
+                    case.batch_size + 1, dtype=torch.int32, device="cuda"
+                )
+                mask_indptr[1:] = torch.cumsum(
+                    torch.tensor([m.numel() for m in masks], device="cuda"), dim=0
+                )
+                with (
+                    torch.no_grad(),
+                    forward_context(ForwardContext(attn_backend=fixture.backend)),
+                ):
+                    fixture.backend.init_forward_metadata(fixture.forward_batch)
+                    fixture.backend.forward_metadata.custom_mask = torch.cat(
+                        [m.flatten() for m in masks]
+                    )
+                    fixture.backend.forward_metadata.mask_indptr = mask_indptr
+                    actual = fixture.actual_module(
+                        fixture.input_hidden, fixture.forward_batch
+                    )
+                expected = dense_attention_reference_with_custom_mask(
+                    fixture.reference_module,
+                    case,
+                    fixture.prefix_hidden,
+                    fixture.input_hidden,
+                    masks,
+                )
+                torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
 
     def test_runner_mode_cuda_graph_decode_cases(self):
         for case in self.CUDA_GRAPH_CASES:
