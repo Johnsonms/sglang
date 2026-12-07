@@ -301,6 +301,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         ranges = torch.full((sum(lengths), 2), -1, dtype=torch.int32)
         offset = 0
         has_image = False
+        has_split_image = False
         for i, (length, prefix) in enumerate(zip(lengths, prefixes)):
             mm_inputs = forward_batch.mm_inputs[i]
             if mm_inputs is not None:
@@ -308,12 +309,23 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                     if not mm_item.is_image():
                         continue
                     for begin, end in mm_item.offsets:
-                        if begin >= prefix and end < prefix + length:
-                            ranges[
-                                offset + begin - prefix : offset + end + 1 - prefix
-                            ] = torch.tensor([begin, end], dtype=torch.int32)
-                            has_image = True
+                        if end < prefix or begin >= prefix + length:
+                            continue
+                        if begin < prefix or end >= prefix + length:
+                            has_split_image = True
+                            continue
+                        ranges[offset + begin - prefix : offset + end + 1 - prefix] = (
+                            torch.tensor([begin, end], dtype=torch.int32)
+                        )
+                        has_image = True
             offset += length
+        if has_split_image:
+            # Constant text so warning_once fires once per process.
+            logger.warning_once(
+                "Gemma 3 images split across a chunk or cached-prefix boundary get "
+                "causal attention. Disable chunked prefill "
+                "(--chunked-prefill-size=-1) for full bidirectional attention."
+            )
         return ranges if has_image else None
 
     @staticmethod
