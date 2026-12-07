@@ -115,6 +115,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         is_topk_gather: bool = True,
         is_split_kv: bool = False,
         paged_kv_tma: Optional[bool] = None,
+        split_floor: Optional[tuple] = None,
     ):
         # paged_kv_tma: None without a page table; True when pages are whole 64-key blocks
         # (page_size % 64 == 0: a block is one TMA box inside a page); False otherwise.
@@ -154,6 +155,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             self.qhead_per_kvhead = 64
             self.pad_qheads = True
         self.pack_gqa = True
+        # SGLang: per-sequence split sizing under a fixed split count (see BlockInfo.split_floor)
+        self.split_floor = split_floor
         assert self.qhead_per_kvhead == 64, "kb64 mainloop: at most 64 Q heads per KV head"
         if not is_topk_gather and has_cu_seqlens_q and not has_seqused_q:
             # Packed varlen scheduling, as the sparse front end (the base sets it for top-k):
@@ -935,6 +938,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             is_split_kv=self.is_split_kv,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead,
             num_splits=num_splits,
+            split_floor=self.split_floor,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,

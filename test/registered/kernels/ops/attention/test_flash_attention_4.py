@@ -1522,6 +1522,102 @@ def test_flash_attn_qv_1cta_split_kv_decode(
         assert err.mean().item() <= 2 * pt_err.mean().item()
 
 
+def test_select_mla_1cta_config_live_length():
+    """Split sizing from a host-side live length (B200 SM count): a short context
+    gets fewer splits than the capacity bound, with the same per-sequence floor,
+    and a short context at a large batch keeps the 2-CTA kernel."""
+    common = dict(num_sms=148, max_seqlen_q=1, num_heads_kv=1, num_splits=0)
+    cap = select_mla_1cta_config(
+        batch_size=1, total_q=1, max_seqlen_k=163840, nheads_per_kv=16, **common
+    )
+    live = select_mla_1cta_config(
+        batch_size=1, total_q=1, max_seqlen_k=1024, nheads_per_kv=16, **common
+    )
+    assert cap.num_splits == 128 and live.num_splits == 16
+    assert cap.split_floor is not None and live.split_floor == cap.split_floor
+    for live_k, expect_2cta in ((1024, True), (2048, False)):
+        config = select_mla_1cta_config(
+            batch_size=48, total_q=48, max_seqlen_k=live_k, nheads_per_kv=32, **common
+        )
+        assert (config is None) == expect_2cta
+    assert (
+        select_mla_1cta_config(
+            batch_size=48, total_q=48, max_seqlen_k=163840, nheads_per_kv=32, **common
+        )
+        is not None
+    )
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+@pytest.mark.parametrize("page_size", [1, 64])
+@pytest.mark.parametrize("nheads", [16, 64])
+def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads):
+    """Absorbed-MLA decode with splits sized per sequence in the kernel: a CUDA
+    graph captured against the page-table capacity replays at short and long
+    live lengths, an eager call with the host-side max_seqlen_k agrees with it,
+    and both match an fp32 reference."""
+    device, dtype = "cuda", torch.bfloat16
+    batch_size, capacity, d, dv = 3, 8192, 64, 512
+    torch.random.manual_seed(nheads + page_size)
+    _, _, page_table, k_cache_paged, v_cache_paged, _ = _generate_block_kvcache(
+        capacity, page_size, batch_size, 1, d, dv, device, dtype, dtype
+    )
+    q = torch.randn(batch_size, nheads, d, device=device, dtype=dtype)
+    qv = torch.randn(batch_size, nheads, dv, device=device, dtype=dtype)
+    cu_seqlens_q = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+    cache_seqlens = torch.full(
+        (batch_size,), capacity, dtype=torch.int32, device=device
+    )
+
+    def run(**kwargs):
+        return flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache_paged,
+            v_cache=v_cache_paged,
+            qv=qv,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,
+            causal=True,
+            num_splits=0,
+            ver=4,
+            **kwargs,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph = run()
+    scale = 1.0 / math.sqrt(d + dv)
+    for lens in ([1000, 17, 640], [capacity, 3000, 1]):
+        cache_seqlens.copy_(torch.tensor(lens, dtype=torch.int32))
+        graph.replay()
+        out_eager = run(max_seqlen_k=max(lens))
+        torch.cuda.synchronize()
+        for b in range(batch_size):
+            rows = (
+                page_table[b].long()[:, None] * page_size
+                + torch.arange(page_size, device=device)
+            ).flatten()[: lens[b]]
+            k = k_cache_paged.flatten(0, 1)[rows, 0].float()
+            v = v_cache_paged.flatten(0, 1)[rows, 0].float()
+            probs = torch.softmax(
+                (q[b].float() @ k.T + qv[b].float() @ v.T) * scale, -1
+            )
+            out_ref = probs @ v
+            out_pt = (probs.to(dtype).float() @ v).to(dtype).float()
+            pt_err = (out_pt - out_ref).abs().max().item()
+            for out in (out_graph, out_eager):
+                assert (
+                    out[b].float() - out_ref
+                ).abs().max().item() <= 2 * pt_err + 1e-5
+
+
 @pytest.mark.skipif(
     not is_sm100_or_sm110_supported(),
     reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",

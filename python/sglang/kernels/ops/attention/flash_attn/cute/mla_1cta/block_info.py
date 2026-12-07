@@ -23,6 +23,12 @@ class BlockInfo:
     # If True, the scheduler packs num_splits into the top 16 bits of split_idx
     pack_split_idx: cutlass.Constexpr[bool] = False
     num_n_blocks_per_split: Optional[cutlass.Constexpr[Int32]] = None
+    # SGLang: size the splits of each sequence from its own KV length. The split count is fixed
+    # at launch (and baked into a CUDA graph), usually for the longest possible sequence; with
+    # split_floor = (target, max_blocks) a sequence of n blocks takes at least
+    # min(max_blocks, ceil(n / target)) blocks per split, so a short sequence uses about `target`
+    # splits and the rest own no block and are skipped.
+    split_floor: cutlass.Constexpr[Optional[Tuple[int, int]]] = None
 
     @cute.jit
     def get_n_block_min_max(
@@ -63,6 +69,14 @@ class BlockInfo:
                     if n_block_max <= n_block_min
                     else (n_block_max - n_block_min + num_splits - 1) // num_splits
                 )
+                if const_expr(self.split_floor is not None):
+                    target, max_blocks = self.split_floor
+                    num_n_blocks_per_split = cutlass.max(
+                        num_n_blocks_per_split,
+                        cutlass.min(
+                            Int32(max_blocks), (n_block_max - n_block_min + target - 1) // target
+                        ),
+                    )
             n_block_min = n_block_min + split_idx * num_n_blocks_per_split
             n_block_max = cutlass.min(n_block_min + num_n_blocks_per_split, n_block_max)
         return n_block_min, n_block_max

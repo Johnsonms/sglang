@@ -17,8 +17,16 @@ from sglang.kernels.ops.attention.flash_attn.cute.mla_1cta.cute_dsl_utils import
 )
 
 MLA_KB64_TILE_MN = (64, 64)
-MLA_KB64_MIN_BLOCKS_PER_SPLIT = 4
 _MAX_SPLITS = 128
+# kb64 split sizing per sequence (in-kernel, see BlockInfo.split_floor): a sequence of n 64-key
+# blocks takes at least min(8, ceil(n / 32)) blocks per split, i.e. about 32 splits up to 16k
+# keys and 512 keys per split beyond. Measured on B200 decode (bs1, 16 heads, 512 to 64k keys).
+MLA_KB64_SPLIT_FLOOR = (32, 8)
+# Decode keeps the 2-CTA kernel when splits * max_seqlen_k <= this * heads and the batch gives
+# the 2-CTA kernel at least a fifth of the SMs. Fitted on B200 (16/32/64 heads, B 16-96,
+# 512-2k keys): e.g. 16 heads at B=64 (2 splits) up to 1k keys,
+# 32 heads at B=48 (3 splits) up to 1.3k keys, 64 heads at B=32 (4 splits) up to 2k keys.
+_KB64_SHORT_SPLIT_KEYS_PER_HEAD = 128
 
 
 class Mla1CtaConfig(NamedTuple):
@@ -26,6 +34,8 @@ class Mla1CtaConfig(NamedTuple):
     tile_n: int
     num_splits: int
     use_clc_scheduler: bool
+    # kb64 + split-KV: per-sequence split sizing in the kernel (BlockInfo.split_floor)
+    split_floor: Optional[tuple] = None
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -35,6 +45,11 @@ def _ceil_div(a: int, b: int) -> int:
 @lru_cache(maxsize=None)
 def get_num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _kb64_blocks_per_split(num_n_blocks: int) -> int:
+    target, max_blocks = MLA_KB64_SPLIT_FLOOR
+    return max(1, min(max_blocks, _ceil_div(num_n_blocks, target)))
 
 
 def _num_splits_heuristic(total_mblocks, num_sms, num_n_blocks, max_splits) -> int:
@@ -75,14 +90,15 @@ def select_mla_1cta_config(
 
     kb64 = nheads_per_kv == 64 or (num_heads_kv == 1 and max_seqlen_q == 1)
     kb64 = kb64 and nheads_per_kv <= 64
+    # Decode with auto splits: the kb64 kernel sizes each sequence's splits from its own length.
+    split_floor = MLA_KB64_SPLIT_FLOOR if kb64 and auto_split and max_seqlen_q == 1 else None
     if kb64:
         tile_m, tile_n = MLA_KB64_TILE_MN
-        q_stage, rows_per_token, min_blocks = 1, tile_m, MLA_KB64_MIN_BLOCKS_PER_SPLIT
+        q_stage, rows_per_token = 1, tile_m
     else:
         tile_m, tile_n = 128, 128
         rows_per_token = nheads_per_kv
         q_stage = 2 if max_seqlen_q * rows_per_token > tile_m else 1
-        min_blocks = 1
     if not auto_split:
         splits = num_splits
     else:
@@ -93,12 +109,31 @@ def select_mla_1cta_config(
             batch_size * _ceil_div(max_seqlen_q * rows_per_token, m_rows),
             _ceil_div(total_q * rows_per_token, m_rows) + partial_tiles,
         )
-        max_splits = min(_MAX_SPLITS, max(1, num_n_blocks // min_blocks))
+        if split_floor is not None:
+            # Upstream caps kb64 at num_n_blocks // 4 splits. With split_floor the cap is the
+            # kernel's per-sequence rule applied to max_seqlen_k, so a live length (eager) and
+            # a capacity bound (CUDA graphs) give a sequence of a given length the same splits.
+            max_splits = _ceil_div(num_n_blocks, _kb64_blocks_per_split(num_n_blocks))
+        else:
+            max_splits = max(1, num_n_blocks // (4 if kb64 else 1))
+        max_splits = min(_MAX_SPLITS, max_splits)
         splits = _num_splits_heuristic(num_tiles, num_sms, num_n_blocks, max_splits)
         # Too few splits for 1CTA to beat 2CTA: upstream uses 2 on kb64 and 5 on the 128-key
         # mainloop. On B200 decode kb64 needed more splits as real heads grow (H32: 3, H64: 4).
         min_splits = min(4, 1 + _ceil_div(nheads_per_kv, 16)) if kb64 else 5
         if splits < min_splits and not route_unsplit():
+            return None
+        if (
+            split_floor is not None
+            and splits >= min_splits
+            and 5 * ctas_2cta >= num_sms
+            and not (pads_dense and nheads_per_kv <= 32)
+            and splits * max_seqlen_k <= _KB64_SHORT_SPLIT_KEYS_PER_HEAD * nheads_per_kv
+        ):
+            # Short live context at a batch that already gives the 2-CTA kernel a fifth of the
+            # SMs: each split's few keys do not pay for the 1-CTA prologue and the combine, and
+            # one 2-CTA pass over the whole context is faster. Only a live
+            # max_seqlen_k (eager) gets here; a capacity bound (CUDA graphs) never does.
             return None
     return Mla1CtaConfig(
         kb64=kb64,
@@ -106,6 +141,7 @@ def select_mla_1cta_config(
         num_splits=splits,
         # Dense 128-key mainloop runs without CLC; kb64 uses it on prefill only.
         use_clc_scheduler=kb64 and max_seqlen_q > 1,
+        split_floor=split_floor if splits > 1 else None,
     )
 
 
@@ -246,7 +282,9 @@ def flash_attn_mla_1cta_fwd(
             is_split_kv=is_split_kv,
         )
         if config.kb64:
-            fa_fwd = FlashAttentionMLAForward1CtaKb64Sm100(**common, paged_kv_tma=paged_kv_tma)
+            fa_fwd = FlashAttentionMLAForward1CtaKb64Sm100(
+                **common, paged_kv_tma=paged_kv_tma, split_floor=config.split_floor
+            )
         else:
             fa_fwd = FlashAttentionMLAForward1CtaSm100(
                 **common,
