@@ -10,7 +10,10 @@ needed, is marked with an ``SGLang:`` comment so a resync finds it.
 
 Users: ``flash_attention_v4.flash_attn_varlen_func`` routes SM100/SM110
 head_dim 256 calls the vendored dedicated hd256 kernel cannot serve (paged KV
-with seqused_k, sliding window, softcap, mask_mod, FP8 with descales) here.
+with seqused_k, sliding window, softcap, mask_mod, FP8 with descales) here,
+and split-KV absorbed-MLA decode to the 1-CTA MLA kernels
+(``flash_fwd_mla_1cta_sm100``, ``flash_fwd_mla_1cta_kb64_sm100``,
+``topk_gather_kv``) through ``flash_attn/cute/mla_1cta_forward.py``.
 The rest of the vendored tree stays as it is; moving more of it onto this
 snapshot is the incremental resync.
 """
