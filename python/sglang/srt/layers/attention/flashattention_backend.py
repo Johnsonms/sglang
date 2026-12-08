@@ -69,8 +69,6 @@ from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
-logger = logging.getLogger(__name__)
-
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -79,6 +77,8 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 from sgl_kernel import merge_state_v2
+
+logger = logging.getLogger(__name__)
 
 
 def _load_fa4_kernels(device_capability):
