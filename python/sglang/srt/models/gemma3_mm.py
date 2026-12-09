@@ -212,7 +212,11 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         mask_dtype: torch.dtype,
     ):
         """Prepare attention masks for multimodal inputs."""
-        backend = get_attn_backend()
+        # The backend that runs this EXTEND, through wrappers (hybrid
+        # prefill/decode, two-batch overlap), as Gemma 4 resolves it. When TBO
+        # splits the batch, its children run with their own metadata and the
+        # images stay causal.
+        backend = get_attn_backend().resolve(ForwardMode.EXTEND)
         if isinstance(backend, TritonAttnBackend):
             assert forward_batch.forward_mode == ForwardMode.EXTEND
             mask = self._build_triton_image_mask(
@@ -256,10 +260,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         from sglang.srt.layers.attention.flashattention_backend import (
             FlashAttentionBackend,
         )
-        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 
-        if isinstance(backend, HybridAttnBackend):
-            backend = backend.prefill_backend
         if (
             isinstance(backend, FlashAttentionBackend)
             and backend.supports_image_masks()

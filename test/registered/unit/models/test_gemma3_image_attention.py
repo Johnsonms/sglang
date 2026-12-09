@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionMetadata,
 )
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import gemma3_mm
@@ -250,6 +251,43 @@ class TestGemma3TritonImageMask(CustomTestCase):
         batch = _batch([4], [0], [[_image_item([(1, 6)])]])
         (mask,) = self._masks(batch)
         self.assertTrue(torch.equal(mask, _causal(4, 0)))
+
+
+def _tbo(primary):
+    backend = TboAttnBackend.__new__(TboAttnBackend)
+    backend.primary = primary
+    backend.children = []
+    return backend
+
+
+class TestGemma3MasksResolveThroughTbo(CustomTestCase):
+    """Under two-batch overlap get_attn_backend() is the TBO wrapper; the
+    mask goes to the primary backend that runs the EXTEND."""
+
+    def _batch(self):
+        return _batch([4], [0], [[_image_item([(1, 2)])]])
+
+    def test_triton_behind_tbo_gets_the_dense_mask(self):
+        primary = _triton_backend()
+        _prepare(_tbo(primary), self._batch())
+        expected = _causal(4, 0)
+        expected[1:3, 1:3] = True
+        self.assertTrue(
+            torch.equal(primary.forward_metadata.custom_mask, expected.flatten())
+        )
+        self.assertEqual(primary.forward_metadata.mask_indptr.tolist(), [0, 16])
+
+    def test_flash_attention_behind_tbo_gets_the_ranges(self):
+        primary = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        primary.forward_metadata = FlashAttentionMetadata()
+        primary.fa_impl_ver = 4
+        primary.fa3_upgrades_to_fa4 = False
+        with patch.object(gemma3_mm, "is_cuda", return_value=True):
+            _prepare(_tbo(primary), self._batch())
+        self.assertEqual(
+            primary.forward_metadata.image_token_ranges.tolist(),
+            [[-1, -1], [1, 2], [1, 2], [-1, -1]],
+        )
 
 
 if __name__ == "__main__":
