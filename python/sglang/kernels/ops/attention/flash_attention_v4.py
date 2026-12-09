@@ -385,6 +385,21 @@ def _unpad_mla_result(result, head_padding):
     return out, lse
 
 
+def _check_mla_1cta_out(out, q, qv) -> None:
+    """The output checks the FA4 interface applies, for the 1-CTA route that bypasses it."""
+    if out is None:
+        return
+    expected = (*q.shape[:-1], qv.shape[-1])
+    if out.requires_grad:
+        raise ValueError("out must not require gradients")
+    if tuple(out.shape) != expected:
+        raise ValueError(f"out has shape {tuple(out.shape)}, expected {expected}")
+    if out.dtype != q.dtype or out.device != q.device:
+        raise ValueError(
+            f"out must be {q.dtype} on {q.device}, got {out.dtype} on {out.device}"
+        )
+
+
 def _select_mla_1cta_config(
     *,
     q,
@@ -424,6 +439,9 @@ def _select_mla_1cta_config(
         batch_size = cu_seqlens_q.shape[0] - 1
         total_q = q.shape[0]
         seqlen_q = total_q
+    if total_q == 0 or batch_size == 0:
+        # Nothing to launch; the existing path returns an empty result.
+        return None
     if isinstance(max_seqlen_q, int):
         seqlen_q = max_seqlen_q
     # Size the splits for the longest live sequence when the caller knows it (a host-side int,
@@ -638,6 +656,7 @@ def flash_attn_varlen_func(
             window_size=window_size,
         )
         if mla_1cta_config is not None:
+            _check_mla_1cta_out(out, q, qv)
             result = flash_attn_mla_1cta_fwd(
                 q,
                 k,
@@ -757,8 +776,6 @@ def flash_attn_with_kvcache(
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k_new: Optional[torch.Tensor] = None,
     max_seqlen_q: Optional[int] = None,
-    # Host-side bound on max(cache_seqlens); sizes the absorbed-MLA split-KV only.
-    max_seqlen_k: Optional[int] = None,
     rotary_seqlens: Optional[torch.Tensor] = None,
     q_descale: Optional[torch.Tensor] = None,
     k_descale: Optional[torch.Tensor] = None,
@@ -785,6 +802,9 @@ def flash_attn_with_kvcache(
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    # Host-side bound on max(cache_seqlens); sizes the absorbed-MLA split-KV only.
+    # Last, so positional callers of the arguments above are unaffected.
+    max_seqlen_k: Optional[int] = None,
     **_: object,
 ):
     if k is not None or v is not None:

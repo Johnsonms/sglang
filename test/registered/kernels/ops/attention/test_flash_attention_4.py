@@ -2,10 +2,12 @@
 
 # Copyright (c) 2025, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
 
+import contextlib
 import itertools
 import math
 import sys
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1705,11 +1707,15 @@ def test_select_mla_1cta_config_live_length():
 )
 @pytest.mark.parametrize("page_size", [1, 64])
 @pytest.mark.parametrize("nheads", [16, 64])
-def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads):
+@pytest.mark.parametrize("poison", [False, True], ids=["plain", "nan_buffers"])
+def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads, poison):
     """Absorbed-MLA decode with splits sized per sequence in the kernel: a CUDA
     graph captured against the page-table capacity replays at short and long
-    live lengths, an eager call with the host-side max_seqlen_k agrees with it,
-    and both match an fp32 reference."""
+    live lengths (across a split-floor step, and with an empty row), an eager
+    call with the host-side max_seqlen_k agrees with it, and both match an fp32
+    reference. With nan_buffers every float buffer the route allocates starts as
+    NaN (refilled at each replay), so a split that owns no KV block must not
+    leak its partials into the combine."""
     device, dtype = "cuda", torch.bfloat16
     batch_size, capacity, d, dv = 3, 8192, 64, 512
     torch.random.manual_seed(nheads + page_size)
@@ -1723,7 +1729,23 @@ def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads):
         (batch_size,), capacity, dtype=torch.int32, device=device
     )
 
+    real_empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        t = real_empty(*args, **kwargs)
+        if t.is_floating_point():
+            t.fill_(float("nan"))
+        return t
+
     def run(**kwargs):
+        with (
+            patch.object(torch, "empty", nan_empty)
+            if poison
+            else contextlib.nullcontext()
+        ):
+            return _run(**kwargs)
+
+    def _run(**kwargs):
         return flash_attn_with_kvcache(
             q=q,
             k_cache=k_cache_paged,
@@ -1745,12 +1767,22 @@ def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads):
     with torch.cuda.graph(graph):
         out_graph = run()
     scale = 1.0 / math.sqrt(d + dv)
-    for lens in ([1000, 17, 640], [capacity, 3000, 1]):
+    for lens in (
+        [1000, 17, 640],
+        [capacity, 3000, 1],
+        [2048, 2049, 4097],
+        [0, 65, capacity],
+        [1000, 17, 640],
+    ):
         cache_seqlens.copy_(torch.tensor(lens, dtype=torch.int32))
         graph.replay()
         out_eager = run(max_seqlen_k=max(lens))
         torch.cuda.synchronize()
         for b in range(batch_size):
+            if lens[b] == 0:
+                for out in (out_graph, out_eager):
+                    assert torch.isfinite(out[b]).all()
+                continue
             rows = (
                 page_table[b].long()[:, None] * page_size
                 + torch.arange(page_size, device=device)
@@ -1767,6 +1799,72 @@ def test_flash_attn_qv_1cta_split_kv_live_lengths(page_size, nheads):
                 assert (
                     out[b].float() - out_ref
                 ).abs().max().item() <= 2 * pt_err + 1e-5
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+@pytest.mark.parametrize("page_size", [1, 64])
+@pytest.mark.parametrize("nheads", [16, 128])
+def test_flash_attn_qv_1cta_empty_batch_explicit_splits(page_size, nheads):
+    """An idle rank's empty decode batch with an explicit split count returns an
+    empty result, as the 2-CTA path does, instead of launching the 1-CTA kernel."""
+    device, dtype, d, dv = "cuda", torch.bfloat16, 64, 512
+    k_cache = torch.randn(4, page_size, 1, d, device=device, dtype=dtype)
+    v_cache = torch.randn(4, page_size, 1, dv, device=device, dtype=dtype)
+    out = flash_attn_with_kvcache(
+        q=torch.empty(0, nheads, d, device=device, dtype=dtype),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        qv=torch.empty(0, nheads, dv, device=device, dtype=dtype),
+        page_table=torch.empty(0, 4, dtype=torch.int32, device=device),
+        cache_seqlens=torch.empty(0, dtype=torch.int32, device=device),
+        cu_seqlens_q=torch.zeros(1, dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        causal=True,
+        num_splits=4,
+        ver=4,
+    )
+    torch.cuda.synchronize()
+    assert out.shape[0] == 0
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(),
+    reason="flash_attn.cute implements qv on SM100/SM110 only (not SM120).",
+)
+def test_flash_attn_qv_1cta_checks_out():
+    """The 1-CTA route keeps the FA4 interface's output checks."""
+    device, dtype, d, dv, nheads, page_size = "cuda", torch.bfloat16, 64, 512, 16, 64
+    k_cache = torch.randn(4, page_size, 1, d, device=device, dtype=dtype)
+    v_cache = torch.randn(4, page_size, 1, dv, device=device, dtype=dtype)
+    common = dict(
+        q=torch.randn(2, nheads, d, device=device, dtype=dtype),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        qv=torch.randn(2, nheads, dv, device=device, dtype=dtype),
+        page_table=torch.arange(4, dtype=torch.int32, device=device).view(2, 2),
+        cache_seqlens=torch.tensor([100, 70], dtype=torch.int32, device=device),
+        cu_seqlens_q=torch.arange(3, dtype=torch.int32, device=device),
+        max_seqlen_q=1,
+        causal=True,
+        num_splits=2,
+        ver=4,
+    )
+    bad = {
+        "requires grad": torch.empty(
+            2, nheads, dv, device=device, dtype=dtype, requires_grad=True
+        ),
+        "shape": torch.empty(2, nheads, d, device=device, dtype=dtype),
+        "dtype": torch.empty(2, nheads, dv, device=device, dtype=torch.float16),
+    }
+    for name, out in bad.items():
+        with pytest.raises(ValueError):
+            flash_attn_with_kvcache(out=out, **common)
+    flash_attn_with_kvcache(
+        out=torch.empty(2, nheads, dv, device=device, dtype=dtype), **common
+    )
 
 
 @pytest.mark.skipif(
