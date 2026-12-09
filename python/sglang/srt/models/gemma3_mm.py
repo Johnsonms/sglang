@@ -238,9 +238,9 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                 backend.bidirectional_block_ids = self._build_xpu_image_block_ids(
                     forward_batch=forward_batch, device=input_ids.device
                 )
-        elif (fa_backend := self._flash_attention_prefill_backend(backend)) is not None:
+        elif (range_backend := self._image_range_prefill_backend(backend)) is not None:
             assert forward_batch.forward_mode == ForwardMode.EXTEND
-            fa_backend.forward_metadata.image_token_ranges = (
+            range_backend.forward_metadata.image_token_ranges = (
                 self._build_image_token_ranges(
                     forward_batch=forward_batch, device=input_ids.device
                 )
@@ -254,17 +254,15 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
             )
 
     @staticmethod
-    def _flash_attention_prefill_backend(backend):
+    def _image_range_prefill_backend(backend):
+        # Backends that apply forward_metadata.image_token_ranges on extend
+        # (FlashAttention via FA4, trtllm_mha via per-token K/V windows) say
+        # so through supports_image_masks(); the prefill CUDA graph runner
+        # asks the same question to keep image prefills off full graphs.
         if not is_cuda():
             return None
-        from sglang.srt.layers.attention.flashattention_backend import (
-            FlashAttentionBackend,
-        )
-
-        if (
-            isinstance(backend, FlashAttentionBackend)
-            and backend.supports_image_masks()
-        ):
+        supports_image_masks = getattr(backend, "supports_image_masks", None)
+        if supports_image_masks is not None and supports_image_masks():
             return backend
         return None
 
@@ -449,7 +447,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         else:
             llm_input_ids = input_ids
 
-        # NOTE: As described in https://huggingface.co/blog/gemma3#multimodality, in the prefill stage of Gemma-3, image tokens use bidirectional attention. Currently, only the TritonAttnBackend supports bidirectional attention; other backends have not yet implemented this. Bidirectional attention is incompatible with CUDA Graph and chunked prefill.
+        # NOTE: As described in https://huggingface.co/blog/gemma3#multimodality, in the prefill stage of Gemma-3, image tokens use bidirectional attention. The Triton, FlashAttention (FA4), trtllm_mha and XPU backends apply it; other backends keep image tokens causal. Bidirectional attention is incompatible with CUDA Graph and chunked prefill.
         if (
             forward_batch.forward_mode
             == ForwardMode.EXTEND  # only Extend mode is supported for now
