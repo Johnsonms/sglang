@@ -12,6 +12,7 @@ from sglang.kernels.ops.attention.flash_attention_v4_upstream import (
     record_route,
     select_impl,
     upstream_varlen_fwd,
+    vendored_sm90_num_splits,
 )
 
 try:
@@ -252,6 +253,19 @@ def flash_attn_varlen_func(
         descale_given=any(t is not None for t in (q_descale, k_descale, v_descale)),
         sf_given=any(t is not None for t in (sfq, sfk, sfv)),
         rel_bias_given=rel_bias is not None or rel_bias_prep_cache is not None,
+        num_splits=num_splits,
+        sm90_num_splits=lambda: vendored_sm90_num_splits(
+            q=q,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            causal=causal,
+            window_size=window_size,
+            mask_mod=mask_mod,
+            num_splits=num_splits,
+        ),
     )
     record_route(impl, reason)
     if impl == IMPL_UPSTREAM:

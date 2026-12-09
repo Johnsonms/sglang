@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from functools import cache
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -75,6 +75,80 @@ def _batch_invariant() -> bool:
     return is_batch_invariant()
 
 
+def vendored_sm90_num_splits(
+    *,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    max_seqlen_k: Optional[int],
+    page_table: Optional[torch.Tensor],
+    causal: bool,
+    window_size: tuple,
+    mask_mod,
+    num_splits: int,
+) -> int:
+    """Split count the vendored SM90 forward would run for this call.
+
+    Mirrors the num_splits < 1 (auto) branch of the vendored _flash_attn_fwd on
+    SM90, with the vendored helpers, so the router sees the same choice.
+    """
+    if num_splits >= 1:
+        return num_splits
+    from sglang.kernels.ops.attention.flash_attn.cute import interface as vendored
+
+    num_head, head_dim = q.shape[-2:]
+    if cu_seqlens_q is None:
+        batch_size, seqlen_q = q.shape[:2]
+        total_q = batch_size * seqlen_q
+    else:
+        batch_size = cu_seqlens_q.shape[0] - 1
+        seqlen_q = None
+        total_q = q.shape[0]
+    if page_table is not None:
+        seqlen_k = v.shape[0] * v.shape[1]
+    else:
+        seqlen_k = v.shape[-3]
+    if seqlen_k == 0 or total_q == 0:
+        return 1
+    num_head_kv, head_dim_v = v.shape[-2:]
+    left, right = window_size
+    if (left, right) == (-1, -1):
+        left = right = None
+    causal, local, left, right = vendored._resolve_causal_local_window(
+        causal, left, right, mask_mod
+    )
+    tile = vendored._tile_size_fwd_sm90(head_dim, head_dim_v, causal, local)
+    tile_m, tile_n = tile.m_block_size, tile.n_block_size
+    if max_seqlen_q is None:
+        max_seqlen_q = seqlen_q if cu_seqlens_q is None else total_q
+    if max_seqlen_k is None:
+        max_seqlen_k = seqlen_k
+    seqlen_k_loaded = max_seqlen_k
+    if local:
+        seqlen_k_loaded = max(
+            0,
+            min(
+                max_seqlen_k,
+                (max_seqlen_k if right is None else right)
+                + (max_seqlen_k if left is None else left)
+                + 1
+                + tile_m,
+            ),
+        )
+    num_m_blocks = (max_seqlen_q * (num_head // num_head_kv) + tile_m - 1) // tile_m
+    total_mblocks = batch_size * num_head_kv * num_m_blocks
+    num_n_blocks = (seqlen_k_loaded + tile_n - 1) // tile_n
+    selector = (
+        vendored.num_splits_heuristic_sm90_decode
+        if max_seqlen_q == 1
+        else vendored.num_splits_heuristic
+    )
+    return selector(
+        total_mblocks, vendored._get_device_num_sms(q.device), num_n_blocks, 128
+    )
+
+
 def upstream_unsupported_reason(
     *,
     q: torch.Tensor,
@@ -83,10 +157,14 @@ def upstream_unsupported_reason(
     descale_given: bool,
     sf_given: bool,
     rel_bias_given: bool,
+    num_splits: int = 1,
+    sm90_num_splits: Optional[Callable[[], int]] = None,
 ) -> Optional[str]:
     """Name of the first feature of this call flash-attn-4 cannot run, else None.
 
-    The order is fixed so a call reports one stable reason.
+    The order is fixed so a call reports one stable reason. sm90_num_splits,
+    evaluated only on SM90 when num_splits < 1 (auto), returns the split count
+    the vendored kernel would pick for the call.
     """
     arch = _device_arch(q.device.index if q.device.index is not None else 0)
     if arch // 10 not in (9, 10, 11):
@@ -108,6 +186,15 @@ def upstream_unsupported_reason(
     if arch // 10 == 9 and q.shape[-1] > 256:
         # Vendored-only: hd512 on SM90 (Gemma-4 global layers).
         return "hd512_sm90"
+    if arch // 10 == 9:
+        # b42's SM90 forward has no split-KV (it asserts num_splits == 1), so a
+        # call the vendored kernel would split (small-batch long-context decode)
+        # stays vendored; unsplit, it is several times slower.
+        splits = num_splits
+        if splits < 1 and sm90_num_splits is not None:
+            splits = sm90_num_splits()
+        if splits > 1:
+            return "num_splits_sm90"
     if _batch_invariant():
         # The batch-invariant switch is a vendored module global.
         return "batch_invariant"

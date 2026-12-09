@@ -112,6 +112,111 @@ class TestFa4RoutingDecision(CustomTestCase):
                 routing.select_impl(**_features(hd512)), ("vendored", "hd512_sm90")
             )
 
+    @unittest.skipUnless(_has_upstream_package(), "flash-attn-4 not installed")
+    def test_sm90_split_kv_stays_vendored(self):
+        with (
+            _ImplOverride("upstream"),
+            mock.patch.object(routing, "_device_arch", return_value=90),
+        ):
+            # An explicit split count > 1, and auto when the vendored kernel
+            # would split, need SM90 split-KV, which flash-attn-4 lacks.
+            self.assertEqual(
+                routing.select_impl(**_features(self.q, num_splits=3)),
+                ("vendored", "num_splits_sm90"),
+            )
+            self.assertEqual(
+                routing.select_impl(
+                    **_features(self.q, num_splits=0, sm90_num_splits=lambda: 4)
+                ),
+                ("vendored", "num_splits_sm90"),
+            )
+            for num_splits, auto in ((0, 1), (1, 4)):
+                with self.subTest(num_splits=num_splits, auto=auto):
+                    self.assertEqual(
+                        routing.select_impl(
+                            **_features(
+                                self.q,
+                                num_splits=num_splits,
+                                sm90_num_splits=lambda: auto,
+                            )
+                        ),
+                        ("upstream", "ok"),
+                    )
+        with (
+            _ImplOverride("upstream"),
+            mock.patch.object(routing, "_device_arch", return_value=100),
+        ):
+            # SM100 has split-KV upstream; the SM90 estimate is never consulted.
+            never = mock.Mock(side_effect=AssertionError("evaluated on SM100"))
+            self.assertEqual(
+                routing.select_impl(
+                    **_features(self.q, num_splits=0, sm90_num_splits=never)
+                ),
+                ("upstream", "ok"),
+            )
+            self.assertEqual(
+                routing.select_impl(**_features(self.q, num_splits=3)),
+                ("upstream", "ok"),
+            )
+
+
+class TestVendoredSm90NumSplits(CustomTestCase):
+    """The router's estimate of the vendored SM90 auto split count."""
+
+    def _decode(self, batch, pool_pages, page_size=128, max_seqlen_k=None):
+        q = torch.empty(batch, 32, 128, dtype=torch.bfloat16, device="cuda")
+        v = torch.empty(
+            pool_pages, page_size, 8, 128, dtype=torch.bfloat16, device="cuda"
+        )
+        page_table = torch.zeros(batch, pool_pages, dtype=torch.int32, device="cuda")
+        cu = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
+        with mock.patch(
+            "sglang.kernels.ops.attention.flash_attn.cute.interface._get_device_num_sms",
+            return_value=132,
+        ):
+            return routing.vendored_sm90_num_splits(
+                q=q,
+                v=v,
+                cu_seqlens_q=cu,
+                max_seqlen_q=1,
+                max_seqlen_k=max_seqlen_k,
+                page_table=page_table,
+                causal=True,
+                window_size=(-1, -1),
+                mask_mod=None,
+                num_splits=0,
+            )
+
+    def test_explicit_count_is_returned(self):
+        q = torch.empty(4, 2, 128, dtype=torch.bfloat16, device="cuda")
+        self.assertEqual(
+            routing.vendored_sm90_num_splits(
+                q=q,
+                v=q,
+                cu_seqlens_q=None,
+                max_seqlen_q=None,
+                max_seqlen_k=None,
+                page_table=None,
+                causal=True,
+                window_size=(-1, -1),
+                mask_mod=None,
+                num_splits=3,
+            ),
+            3,
+        )
+
+    def test_batch1_long_context_decode_splits(self):
+        # 72 pages x 128 = 9216 KV tokens, 8 KV heads: 8 m-blocks on 132 SMs.
+        self.assertGreater(self._decode(batch=1, pool_pages=72), 1)
+
+    def test_full_batch_decode_does_not_split(self):
+        # 32 requests x 8 KV heads fill the SMs: one split.
+        self.assertEqual(self._decode(batch=32, pool_pages=72), 1)
+
+    def test_short_kv_decode_does_not_split(self):
+        # At most 4 KV tiles never split.
+        self.assertEqual(self._decode(batch=1, pool_pages=4), 1)
+
 
 @unittest.skipUnless(_has_upstream_package(), "flash-attn-4 not installed")
 @unittest.skipIf(
