@@ -406,6 +406,25 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
             ),
             ((5, 180),),
         ),
+        # The 176-token image is longer than the window: image queries keep
+        # every later same-image key, only the left window bound applies.
+        *(
+            (
+                DenseAttentionCase(
+                    name=f"model_mask_image_span_longer_than_window_{window}",
+                    backend="triton",
+                    forward_mode=ForwardMode.EXTEND,
+                    num_heads=4,
+                    num_kv_heads=2,
+                    page_size=16,
+                    prefix_lens=(0,),
+                    extend_lens=(200,),
+                    sliding_window_size=window,
+                ),
+                ((5, 180),),
+            )
+            for window in (128, 64)
+        ),
     )
 
     def test_model_mask_extend_cases(self):
