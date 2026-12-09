@@ -215,7 +215,11 @@ async def fa4_upstream_prefill(
     chunk = get_schedule().chunked_prefill_size
     if chunk is None or chunk <= 0:
         chunk = get_schedule().max_prefill_tokens
+    # The request validator checks max_req_input_len (which leaves room for
+    # output tokens), so clip to it; max_req_len alone overshoots.
     max_len = tokenizer_manager.max_req_len - 2
+    if tokenizer_manager.max_req_input_len is not None:
+        max_len = min(max_len, tokenizer_manager.max_req_input_len - 1)
     vocab = max(2, min(tokenizer_manager.model_config.vocab_size, 2**15))
     rng = np.random.default_rng(0)
 
