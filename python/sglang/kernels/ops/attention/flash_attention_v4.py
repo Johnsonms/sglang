@@ -249,6 +249,7 @@ def flash_attn_varlen_func(
     impl, reason = select_impl(
         q=q,
         k=k,
+        v=v,
         qv=qv,
         descale_given=any(t is not None for t in (q_descale, k_descale, v_descale)),
         sf_given=any(t is not None for t in (sfq, sfk, sfv)),
