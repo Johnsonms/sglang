@@ -90,6 +90,31 @@ class TestTrtllmImageWindowBounds(CustomTestCase):
         backend.forward_metadata.image_token_ranges = None
         self.assertIsNone(backend._image_window_bounds(_decoder_layer(-1), 7, False))
 
+    def test_gemma3_ranges_for_cached_and_chunk_cut_images(self):
+        # Request 0: 4 cached tokens, extend abs 4..7; a radix hit cut its
+        # image at abs 2..5, so rows 4..5 see keys to 5 (2..3 are cached).
+        # Request 1: first chunk abs 0..3 of an image at abs 2..6; its later
+        # keys are not computed yet, so it stays causal.
+        batch = SimpleNamespace(
+            extend_seq_lens_cpu=[4, 4],
+            extend_prefix_lens_cpu=[4, 0],
+            mm_inputs=[
+                SimpleNamespace(mm_items=[_image((2, 5))]),
+                SimpleNamespace(mm_items=[_image((2, 6))]),
+            ],
+        )
+        ranges = Gemma3ForConditionalGeneration._build_image_token_ranges(
+            forward_batch=batch, device="cpu"
+        )
+        backend = _trtllm_backend(
+            cu_seqlens_q=[0, 4, 8], cache_seqlens=[8, 4], ranges=ranges.tolist()
+        )
+        starts, ends = backend._image_window_bounds(
+            _decoder_layer(-1), num_q_rows=8, unsupported=False
+        )
+        self.assertEqual(starts.tolist(), [0] * 8)
+        self.assertEqual(ends.tolist(), [5, 5, 6, 7, 0, 1, 2, 3])
+
 
 def _image(*offsets):
     return SimpleNamespace(is_image=lambda: True, offsets=list(offsets))

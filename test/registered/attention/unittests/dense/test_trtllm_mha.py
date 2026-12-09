@@ -505,9 +505,10 @@ class TestTRTLLMMHAImageWindows(CustomTestCase):
     Gemma 3 builds forward_metadata.image_token_ranges; the backend turns them
     into per-token K/V windows (variable_window_token_starts / _ends) for the
     real kernel. Each case batches several requests with cached prefixes and
-    compares against a dense reference: causal, plus every image that lies
-    wholly in this extend seen whole by its rows. An image running past the
-    extend (a chunk end) stays causal.
+    compares against a dense reference: causal, plus every image whose end is
+    in this extend seen whole by its rows in this extend, also when it starts
+    in the cached prefix (a radix hit inside the image). An image running
+    past the extend (a chunk end) stays causal.
     """
 
     # The variable-window kernels exist for head dims 128 and 256.
@@ -537,6 +538,20 @@ class TestTRTLLMMHAImageWindows(CustomTestCase):
             (20, 12, 33),
             (((18, 25),), (), ((0, 9), (12, 31))),
             None,
+        ),
+        (
+            "cached_prefix_ends_inside_an_image",
+            (32, 16),
+            (24, 30),
+            (((20, 40),), ((5, 20), (24, 40))),
+            None,
+        ),
+        (
+            "cached_prefix_inside_an_image_sliding_window",
+            (32, 16),
+            (24, 30),
+            (((20, 40),), ((5, 20), (24, 40))),
+            8,
         ),
         (
             "chunk_end_inside_an_image",
@@ -574,7 +589,7 @@ class TestTRTLLMMHAImageWindows(CustomTestCase):
             keys = torch.arange(prefix + length)[None, :]
             mask = keys <= pos
             for begin, end in req_spans:
-                if begin >= prefix and end < prefix + length:
+                if end < prefix + length:
                     mask |= (
                         (pos >= begin) & (pos <= end) & (keys >= begin) & (keys <= end)
                     )

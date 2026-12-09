@@ -84,12 +84,9 @@ class TestGemma3ImageTokenRanges(CustomTestCase):
             rows = ranges[offset : offset + r["length"]]
             offset += r["length"]
             ours = _ranges_allowed(rows, r["prefix"], r["length"])
+            # Includes an image cut by the cached prefix (the last request):
+            # its tail rows see the whole image, cached keys included.
             ref = _hf_allowed(r["prefix"] + r["length"], r["images"])[r["prefix"] :]
-            split = [s for s in r["images"] or [] if s[0] < r["prefix"] <= s[1]]
-            if split:
-                torch.testing.assert_close(rows, torch.full_like(rows, -1))
-                self.assertFalse(torch.equal(ours, ref))
-                continue
             self.assertTrue(torch.equal(ours, ref), r)
 
     def test_flash_attention_prefill_gets_the_image_ranges(self):
@@ -230,16 +227,27 @@ class TestGemma3TritonImageMask(CustomTestCase):
         )
         for r, mask in zip(REQUESTS, self._masks(batch)):
             ref = _hf_allowed(r["prefix"] + r["length"], r["images"])[r["prefix"] :]
-            split = [s for s in r["images"] or [] if s[0] < r["prefix"] <= s[1]]
-            if split:
-                self.assertTrue(torch.equal(mask, _causal(r["length"], r["prefix"])))
-                continue
             self.assertTrue(torch.equal(mask, ref), r)
 
-    def test_split_and_cached_images_stay_causal(self):
-        # One image straddles the cached prefix, one runs past this chunk,
-        # and one lies wholly in the cached prefix; the range path agrees.
+    def test_prefix_cut_image_is_bidirectional_chunk_cut_stays_causal(self):
+        # Extend abs 4..7. One image lies wholly in the cached prefix (0..2),
+        # one is cut only by the cached prefix (3..5): a radix hit inside it,
+        # whose tail rows 4..5 must see keys 3..5 as on the cold prefill.
+        # One runs past this chunk (7..9) and stays causal. The range path
+        # agrees.
         batch = _batch([4], [4], [[_image_item([(0, 2), (3, 5), (7, 9)])]])
+        (mask,) = self._masks(batch)
+        expected = _causal(4, 4)
+        expected[0:2, 3:6] = True
+        self.assertTrue(torch.equal(mask, expected))
+        ranges = Gemma3._build_image_token_ranges(forward_batch=batch, device="cpu")
+        self.assertEqual(ranges.tolist(), [[3, 5], [3, 5], [-1, -1], [-1, -1]])
+        self.assertTrue(torch.equal(_ranges_allowed(ranges, 4, 4), expected))
+
+    def test_image_cut_by_prefix_and_chunk_end_stays_causal(self):
+        # Extend abs 4..7 inside an image at abs 2..9: its last keys are not
+        # computed yet, so no row may look past itself.
+        batch = _batch([4], [4], [[_image_item([(2, 9)])]])
         (mask,) = self._masks(batch)
         self.assertTrue(torch.equal(mask, _causal(4, 4)))
         ranges = Gemma3._build_image_token_ranges(forward_batch=batch, device="cpu")

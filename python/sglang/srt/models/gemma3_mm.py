@@ -282,10 +282,15 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                     for begin, end in mm_item.offsets:
                         if end < prefix or begin >= prefix + length:
                             continue
-                        if begin < prefix or end >= prefix + length:
+                        if end >= prefix + length:
                             split_images += 1
                             continue
-                        ranges[offset + begin - prefix : offset + end + 1 - prefix] = (
+                        # An image cut only by the cached prefix (a radix hit
+                        # inside it) stays bidirectional: its earlier keys are
+                        # in the KV cache, so its rows here can see the whole
+                        # image, as on a prefill without the hit.
+                        first = max(begin, prefix)
+                        ranges[offset + first - prefix : offset + end + 1 - prefix] = (
                             torch.tensor([begin, end], dtype=torch.int32)
                         )
             offset += length
@@ -299,8 +304,8 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
     ):
         # Flattened per-request [extend, prefix + extend] masks for the Triton
         # backend, and their indptr: causal, plus full attention within each
-        # image that lies wholly in this extend. Images split across a chunk or
-        # cached-prefix boundary stay causal, as in _build_image_token_ranges.
+        # image that ends in this extend, as in _build_image_token_ranges.
+        # Images that run past the end of this chunk stay causal.
         lengths = forward_batch.extend_seq_lens_cpu
         prefixes = forward_batch.extend_prefix_lens_cpu
         if not lengths:
@@ -320,10 +325,11 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                     for begin, end in mm_item.offsets:
                         if end < prefix or begin >= prefix + length:
                             continue
-                        if begin < prefix or end >= prefix + length:
+                        if end >= prefix + length:
                             split_images += 1
                             continue
-                        mask[begin - prefix : end + 1 - prefix, begin : end + 1] = 1
+                        first = max(begin, prefix)
+                        mask[first - prefix : end + 1 - prefix, begin : end + 1] = 1
             masks.append(mask.flatten())
             indptr.append(indptr[-1] + mask.numel())
         if split_images:
