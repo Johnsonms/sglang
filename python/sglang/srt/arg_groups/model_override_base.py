@@ -369,9 +369,18 @@ def fa4_sm100_serves_head_dims(model_config) -> bool:
     )
 
 
+def fa4_sm100_hd512_pairs(model_config) -> list:
+    """Head-dim pairs with a 512 side, which fa4 runs on SM100 only as absorbed MLA
+    (K == V); for separate K/V they fail at CUDA-graph capture or the first request.
+    """
+    return sorted(
+        {(qk, vo) for qk, vo in _attn_head_dim_pairs(model_config) if 512 in (qk, vo)}
+    )
+
+
 def _sm100_mha_backend(model_config) -> str:
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
-    if model_config.has_asymmetric_kv:
+    if model_config.has_asymmetric_kv and not fa4_sm100_hd512_pairs(model_config):
         return "fa4"
     if trtllm_gen_mha_serves_head_dims(model_config):
         return "trtllm_mha"

@@ -9,6 +9,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    fa4_sm100_hd512_pairs,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
@@ -109,6 +110,21 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     if model_config.is_encoder_decoder:
         raise ValueError(
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
+        )
+
+
+def _check_fa4_sm100_head_dims(model_config: Any) -> None:
+    hd512_pairs = fa4_sm100_hd512_pairs(model_config)
+    if hd512_pairs:
+        # trtllm-gen ships SM100/SM103 kernels only.
+        fallback = "trtllm_mha" if get_platform().is_sm100 else "triton"
+        raise ValueError(
+            "The fa4 attention backend cannot run non-MLA attention with "
+            "(head_dim, v_head_dim) "
+            f"{', '.join(map(str, hd512_pairs))} on SM100/SM103/SM110: "
+            "its standard forward cannot fit S and O for head_dim_v 512 in tensor "
+            "memory, and its head_dim 512 kernel is absorbed MLA, which needs K == V. "
+            f"Use --attention-backend {fallback}, the default for these models here."
         )
 
 
@@ -243,6 +259,13 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "requires SM100 (trtllm-gen context kernel): the SM90/SM120 "
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
+
+    if (
+        "fa4" in (prefill_backend, decode_backend)
+        and get_platform().is_sm100_or_sm110
+        and not use_mla_backend(server_args)
+    ):
+        _check_fa4_sm100_head_dims(model_config)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 

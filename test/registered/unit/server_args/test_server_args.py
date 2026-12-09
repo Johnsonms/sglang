@@ -2570,6 +2570,96 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestFa4Sm100Hd512Reject(CustomTestCase):
+    """fa4 must be refused at startup for non-MLA head_dim 512 attention (Gemma-4
+    global layers) on SM100/SM110, in either phase; it otherwise fails at decode
+    CUDA-graph capture or the first request."""
+
+    SM90 = dict(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
+    SM100 = dict(is_sm90=False, is_sm100=True, is_sm100_or_sm110=True)
+    SM110 = dict(is_sm90=False, is_sm100=False, is_sm100_or_sm110=True)
+    GEMMA4_DIMS = dict(head_dim=512, v_head_dim=512, swa_head_dim=256)
+
+    def _make_args(
+        self,
+        attention_backend,
+        prefill=None,
+        decode=None,
+        *,
+        head_dim,
+        v_head_dim,
+        swa_head_dim,
+        mla=False,
+    ):
+        args = ServerArgs(model_path="dummy")
+        args.attention_backend = attention_backend
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = decode
+        args._model_config = MagicMock()
+        args._model_config.attention_arch = (
+            AttentionArch.MLA if mla else AttentionArch.MHA
+        )
+        args._model_config.head_dim = head_dim
+        args._model_config.v_head_dim = v_head_dim
+        args._model_config.swa_head_dim = swa_head_dim
+        args._model_config.swa_v_head_dim = swa_head_dim
+        return args
+
+    def _handle(self, args, platform):
+        with override_platform(**platform):
+            handle_attention_backend_compatibility(args)
+
+    def test_sm100_family_rejects_fa4_in_any_phase(self):
+        for platform_name, platform, fallback in (
+            ("SM100", self.SM100, "trtllm_mha"),
+            ("SM110", self.SM110, "triton"),
+        ):
+            for backends in (
+                dict(attention_backend="fa4"),
+                dict(attention_backend=None, prefill="fa4", decode=fallback),
+                dict(attention_backend=None, prefill=fallback, decode="fa4"),
+            ):
+                args = self._make_args(**backends, **self.GEMMA4_DIMS)
+                with (
+                    self.subTest(platform=platform_name, **backends),
+                    self.assertRaisesRegex(
+                        ValueError,
+                        rf"\(512, 512\) on SM100.*--attention-backend {fallback},",
+                    ),
+                ):
+                    self._handle(args, platform)
+
+    def test_hd512_on_only_one_side_or_only_the_swa_layers_is_rejected(self):
+        for dims in (
+            dict(head_dim=128, v_head_dim=128, swa_head_dim=512),
+            dict(head_dim=256, v_head_dim=512, swa_head_dim=256),
+        ):
+            args = self._make_args("fa4", **dims)
+            with self.subTest(**dims), self.assertRaisesRegex(ValueError, "512"):
+                self._handle(args, self.SM100)
+
+    def test_allowed_cases(self):
+        cases = {
+            "trtllm_mha on SM100": (self.SM100, "trtllm_mha", self.GEMMA4_DIMS, False),
+            "fa4 on SM90 (hd512 is supported)": (
+                self.SM90,
+                "fa4",
+                self.GEMMA4_DIMS,
+                False,
+            ),
+            "absorbed MLA on SM100": (self.SM100, "fa4", self.GEMMA4_DIMS, True),
+            "hd256 on SM100": (
+                self.SM100,
+                "fa4",
+                dict(head_dim=256, v_head_dim=256, swa_head_dim=256),
+                False,
+            ),
+        }
+        for label, (platform, backend, dims, mla) in cases.items():
+            with self.subTest(label):
+                self._handle(self._make_args(backend, **dims, mla=mla), platform)
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
