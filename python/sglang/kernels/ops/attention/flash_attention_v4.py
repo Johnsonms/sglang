@@ -7,6 +7,12 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.flash_attention_v4_upstream import (
+    IMPL_UPSTREAM,
+    record_route,
+    select_impl,
+    upstream_varlen_fwd,
+)
 
 try:
     from sglang.kernels.ops.attention.flash_attn.cute import (
@@ -239,6 +245,48 @@ def flash_attn_varlen_func(
         ) from _flash_attn_import_error
 
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
+    impl, reason = select_impl(
+        q=q,
+        k=k,
+        qv=qv,
+        descale_given=any(t is not None for t in (q_descale, k_descale, v_descale)),
+        sf_given=any(t is not None for t in (sfq, sfk, sfv)),
+        rel_bias_given=rel_bias is not None or rel_bias_prep_cache is not None,
+    )
+    record_route(impl, reason)
+    if impl == IMPL_UPSTREAM:
+        if qv is not None and num_splits < 1:
+            num_splits = 1
+        result = upstream_varlen_fwd(
+            q=q,
+            k=k,
+            v=v,
+            qv=qv,
+            cu_seqlens_q=_maybe_contiguous(cu_seqlens_q),
+            cu_seqlens_k=_maybe_contiguous(cu_seqlens_k),
+            seqused_q=_maybe_contiguous(seqused_q),
+            seqused_k=_maybe_contiguous(seqused_k),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=_maybe_contiguous(page_table),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink if learnable_sink is not None else sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            mask_mod=mask_mod,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            return_lse=return_softmax_lse,
+            out=out,
+        )
+        return result if return_softmax_lse else result[0]
+
     if (
         qv is None
         and q.shape[-1] == 256

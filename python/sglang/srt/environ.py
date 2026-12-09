@@ -1500,6 +1500,15 @@ class Envs:
     # ===================================================================
     SGLANG_IS_FLASHINFER_AVAILABLE = EnvBool(True)
     SGLANG_FLASHINFER_USE_PAGED = EnvBool(False)
+    # FlashAttention-4 implementation behind the fa4 wrappers: "vendored" (the
+    # copy under sglang/kernels/ops/attention/flash_attn/cute) or "upstream"
+    # (the installed flash-attn-4 package, flash_attn.cute). "upstream" routes
+    # each call whose features the package supports and keeps the vendored
+    # kernel for the rest.
+    SGLANG_FA4_IMPL = EnvStr("vendored")
+    # Log each new (implementation, reason) route of the fa4 wrappers and its
+    # running count at powers of two.
+    SGLANG_DEBUG_FA4_IMPL_ROUTING = EnvBool(False)
     # Force FlashInfer decode on (1) or off (0) tensor cores; unset picks from
     # the KV cache dtype and the GQA group size.
     SGLANG_FLASHINFER_USE_TENSOR_CORE = EnvBool(None)
