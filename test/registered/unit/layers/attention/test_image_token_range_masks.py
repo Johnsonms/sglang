@@ -214,5 +214,54 @@ class TestGemma3ImageTokenRanges(CustomTestCase):
         self.assertIsNone(self.build(_gemma3_batch([2], [0], [[audio]])))
 
 
+def _causal(length, prefix):
+    return torch.ones(length, prefix + length, dtype=torch.bool).tril(diagonal=prefix)
+
+
+class TestGemma3TritonImageMask(CustomTestCase):
+    build = staticmethod(Gemma3ForConditionalGeneration._build_triton_image_mask)
+
+    def _masks(self, batch):
+        flat, indptr = self.build(batch, "cpu", torch.bool)
+        self.assertEqual(indptr.dtype, torch.int32)
+        masks = []
+        for i, (length, prefix) in enumerate(
+            zip(batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu)
+        ):
+            masks.append(flat[indptr[i] : indptr[i + 1]].view(length, prefix + length))
+        return masks
+
+    def test_whole_images_are_bidirectional(self):
+        # Request 0: text only. Request 1: 2 cached tokens, image at abs 3..5.
+        batch = _gemma3_batch(
+            lengths=[2, 6], prefixes=[0, 2], mm_items=[None, [_image((3, 5))]]
+        )
+        text, image = self._masks(batch)
+        self.assertTrue(torch.equal(text, _causal(2, 0)))
+        expected = _causal(6, 2)
+        expected[1:4, 3:6] = True
+        self.assertTrue(torch.equal(image, expected))
+
+    def test_split_and_cached_images_stay_causal(self):
+        # Same batch as the range-path test: one image straddles the cached
+        # prefix, one runs past this chunk, one lies wholly in the prefix.
+        # Both paths keep all of them causal.
+        batch = _gemma3_batch(
+            lengths=[4], prefixes=[4], mm_items=[[_image((0, 2), (3, 5), (7, 9))]]
+        )
+        (mask,) = self._masks(batch)
+        self.assertTrue(torch.equal(mask, _causal(4, 4)))
+        self.assertIsNone(
+            Gemma3ForConditionalGeneration._build_image_token_ranges(batch)
+        )
+
+    def test_first_chunk_of_a_split_image_stays_causal(self):
+        # The chunk holds abs 0..3 of an image at abs 1..6: query 1 must not
+        # read key 3 (it did when only the image start was checked).
+        batch = _gemma3_batch(lengths=[4], prefixes=[0], mm_items=[[_image((1, 6))]])
+        (mask,) = self._masks(batch)
+        self.assertTrue(torch.equal(mask, _causal(4, 0)))
+
+
 if __name__ == "__main__":
     unittest.main()

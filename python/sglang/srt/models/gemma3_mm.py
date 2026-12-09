@@ -49,6 +49,13 @@ from sglang.srt.utils import flatten_nested_list, is_xpu
 
 logger = logging.getLogger(__name__)
 
+# Constant text so warning_once fires once per process.
+_SPLIT_IMAGE_WARNING = (
+    "Gemma 3 images split across a chunk or cached-prefix boundary get "
+    "causal attention. Disable chunked prefill "
+    "(--chunked-prefill-size=-1) for full bidirectional attention."
+)
+
 
 class Gemma3MultiModalProjector(nn.Module):
     """Projector for Gemma3 multimodal."""
@@ -224,55 +231,13 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                 )
         elif isinstance(backend, TritonAttnBackend):
             assert forward_batch.forward_mode == ForwardMode.EXTEND
-            bidirectional_attn_masks_list = []
-            bidirectional_attn_mask_indptr = torch.zeros(
-                forward_batch.batch_size + 1, dtype=torch.int32, device=input_ids.device
+            mask = self._build_triton_image_mask(
+                forward_batch, input_ids.device, mask_dtype
             )
-
-            for i in range(forward_batch.batch_size):
-                bidirectional_attn_mask = torch.empty(
-                    forward_batch.extend_seq_lens[i],
-                    forward_batch.extend_seq_lens[i]
-                    + forward_batch.extend_prefix_lens[i],
-                    dtype=mask_dtype,
-                    device=input_ids.device,
-                )
-                bidirectional_attn_mask.fill_(1)
-                bidirectional_attn_mask = bidirectional_attn_mask.tril(
-                    diagonal=forward_batch.extend_prefix_lens[i]
-                )
-
-                # Consider bidirectional attention between image tokens
-                mm_inputs = forward_batch.mm_inputs[i]
-                for mm_item in mm_inputs.mm_items:
-                    if mm_item.is_image():
-                        for im_begin, im_end in mm_item.offsets:
-                            if (
-                                im_begin >= forward_batch.extend_prefix_lens[i]
-                            ):  # compatible with radix cache
-                                bidirectional_attn_mask[
-                                    im_begin
-                                    - forward_batch.extend_prefix_lens[i] : im_end
-                                    + 1
-                                    - forward_batch.extend_prefix_lens[i],
-                                    im_begin : im_end + 1,
-                                ] = 1
-                bidirectional_attn_masks_list.append(bidirectional_attn_mask.flatten())
-                bidirectional_attn_mask_indptr[i + 1] = (
-                    bidirectional_attn_mask_indptr[i]
-                    + bidirectional_attn_mask.nelement()
-                )
-
-            if bidirectional_attn_masks_list:
-                bidirectional_attn_masks = torch.cat(
-                    bidirectional_attn_masks_list, dim=0
-                )
-                get_attn_backend().forward_metadata.mask_indptr = (
-                    bidirectional_attn_mask_indptr
-                )
-                get_attn_backend().forward_metadata.custom_mask = (
-                    bidirectional_attn_masks
-                )
+            if mask is not None:
+                custom_mask, mask_indptr = mask
+                backend.forward_metadata.mask_indptr = mask_indptr
+                backend.forward_metadata.custom_mask = custom_mask
         elif is_xpu():
             # XPU takes a per extend-token image-block id (image index, -1 for
             # text); the sgl-kernel-xpu FMHA prefill turns it into bidirectional
@@ -291,7 +256,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         # Absolute [begin, end] of the image each extend token belongs to, or
         # None when no whole image lies in this extend (keeps causal pruning).
         # Images split across a chunk or cached-prefix boundary stay causal,
-        # as on Triton.
+        # as on Triton (_build_triton_image_mask).
         lengths = forward_batch.extend_seq_lens_cpu
         prefixes = forward_batch.extend_prefix_lens_cpu
         ranges = torch.full((sum(lengths), 2), -1, dtype=torch.int32)
@@ -316,13 +281,45 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                         has_image = True
             offset += length
         if has_split_image:
-            # Constant text so warning_once fires once per process.
-            logger.warning_once(
-                "Gemma 3 images split across a chunk or cached-prefix boundary get "
-                "causal attention. Disable chunked prefill "
-                "(--chunked-prefill-size=-1) for full bidirectional attention."
-            )
+            logger.warning_once(_SPLIT_IMAGE_WARNING)
         return ranges if has_image else None
+
+    @staticmethod
+    def _build_triton_image_mask(
+        forward_batch: ForwardBatch, device, mask_dtype: torch.dtype
+    ):
+        # Flattened per-request [extend, prefix + extend] masks for the Triton
+        # backend, and their indptr: causal, plus full attention within each
+        # image that lies wholly in this extend. Images split across a chunk or
+        # cached-prefix boundary stay causal, as on the range path.
+        lengths = forward_batch.extend_seq_lens_cpu
+        prefixes = forward_batch.extend_prefix_lens_cpu
+        if not lengths:
+            return None
+        masks = []
+        indptr = [0]
+        has_split_image = False
+        for i, (length, prefix) in enumerate(zip(lengths, prefixes)):
+            mask = torch.ones(
+                length, prefix + length, dtype=mask_dtype, device=device
+            ).tril(diagonal=prefix)
+            mm_inputs = forward_batch.mm_inputs[i]
+            if mm_inputs is not None:
+                for mm_item in mm_inputs.mm_items:
+                    if not mm_item.is_image():
+                        continue
+                    for begin, end in mm_item.offsets:
+                        if end < prefix or begin >= prefix + length:
+                            continue
+                        if begin < prefix or end >= prefix + length:
+                            has_split_image = True
+                            continue
+                        mask[begin - prefix : end + 1 - prefix, begin : end + 1] = 1
+            masks.append(mask.flatten())
+            indptr.append(indptr[-1] + mask.numel())
+        if has_split_image:
+            logger.warning_once(_SPLIT_IMAGE_WARNING)
+        return torch.cat(masks), torch.tensor(indptr, dtype=torch.int32, device=device)
 
     @staticmethod
     def _build_xpu_image_block_ids(forward_batch: ForwardBatch, device):
