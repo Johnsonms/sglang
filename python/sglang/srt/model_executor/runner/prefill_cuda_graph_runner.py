@@ -404,6 +404,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     _use_draft_input_embeds = False
     _fa4_prefill = False
+    # The prefill backend applies per-forward image_token_ranges (trtllm_mha).
+    _image_range_prefill = False
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
@@ -448,6 +450,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._fa4_prefill = getattr(
             prefill_attn_backend, "fa_impl_ver", None
         ) == 4 or getattr(prefill_attn_backend, "fa3_upgrades_to_fa4", False)
+        self._image_range_prefill = getattr(
+            prefill_attn_backend, "supports_image_token_ranges", False
+        )
         # --- model flags ----------------------------------------------
         self.quant_config = getattr(model_runner.model, "quant_config", None)
         self.is_multimodal = model_runner.model_config.is_multimodal
@@ -1584,10 +1589,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
         ):
             return False
-        # Full replay bypasses forward_extend's Python image-mask guard.
-        # Keep FA4 multimodal prefill eager until its full-graph path is
-        # supported; both forward dispatch and the DP vote use this policy.
-        if self._is_full_backend and self._fa4_prefill and contains_mm_inputs:
+        # Full replay runs the attention calls captured from a text-only
+        # dummy, so image_token_ranges installed for this forward would be
+        # ignored (causal). Keep multimodal prefill eager on backends that
+        # take image masks (FA4, trtllm_mha) until the full-graph path
+        # carries them; both forward dispatch and the DP vote use this policy.
+        if (
+            self._is_full_backend
+            and contains_mm_inputs
+            and (self._fa4_prefill or self._image_range_prefill)
+        ):
             return False
         if self._is_full_backend and batch_size > self._capture_req_slots:
             return False
