@@ -2571,9 +2571,10 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 
 
 class TestFa4Sm100Hd512Reject(CustomTestCase):
-    """fa4 must be refused at startup for non-MLA head_dim 512 attention (Gemma-4
-    global layers) on SM100/SM110, in either phase; it otherwise fails at decode
-    CUDA-graph capture or the first request."""
+    """The standard FA4 paged path must be refused at startup for non-MLA attention
+    with a 512 head-dim side (Gemma-4 global layers) on SM100/SM110, in either
+    phase; it otherwise fails at decode CUDA-graph capture or the first request.
+    SM103 sets the same platform flags as SM100, so the SM100 cases cover it."""
 
     SM90 = dict(is_sm90=True, is_sm100=False, is_sm100_or_sm110=False)
     SM100 = dict(is_sm90=False, is_sm100=True, is_sm100_or_sm110=True)
@@ -2590,12 +2591,16 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
         v_head_dim,
         swa_head_dim,
         mla=False,
+        architecture="Gemma4ForConditionalGeneration",
+        dllm_algorithm=None,
     ):
         args = ServerArgs(model_path="dummy")
         args.attention_backend = attention_backend
         args.prefill_attention_backend = prefill
         args.decode_attention_backend = decode
+        args.dllm_algorithm = dllm_algorithm
         args._model_config = MagicMock()
+        args._model_config.hf_config.architectures = [architecture]
         args._model_config.attention_arch = (
             AttentionArch.MLA if mla else AttentionArch.MHA
         )
@@ -2610,54 +2615,74 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
             handle_attention_backend_compatibility(args)
 
     def test_sm100_family_rejects_fa4_in_any_phase(self):
-        for platform_name, platform, fallback in (
+        for platform_name, platform, use_instead in (
             ("SM100", self.SM100, "trtllm_mha"),
             ("SM110", self.SM110, "triton"),
         ):
             for backends in (
                 dict(attention_backend="fa4"),
-                dict(attention_backend=None, prefill="fa4", decode=fallback),
-                dict(attention_backend=None, prefill=fallback, decode="fa4"),
+                dict(attention_backend=None, prefill="fa4", decode=use_instead),
+                dict(attention_backend=None, prefill=use_instead, decode="fa4"),
             ):
                 args = self._make_args(**backends, **self.GEMMA4_DIMS)
                 with (
                     self.subTest(platform=platform_name, **backends),
                     self.assertRaisesRegex(
                         ValueError,
-                        rf"\(512, 512\) on SM100.*--attention-backend {fallback},",
+                        rf"\(head_dim, v_head_dim\) \(512, 512\):.*"
+                        rf"--attention-backend {use_instead}\.$",
                     ),
                 ):
                     self._handle(args, platform)
 
-    def test_hd512_on_only_one_side_or_only_the_swa_layers_is_rejected(self):
-        for dims in (
-            dict(head_dim=128, v_head_dim=128, swa_head_dim=512),
-            dict(head_dim=256, v_head_dim=512, swa_head_dim=256),
+    def test_hd512_on_one_side_or_only_on_swa_layers_is_rejected(self):
+        """The advice follows the SM100 default rule: trtllm_mha only when it has
+        kernels for every pair (equal K/V widths), else triton."""
+        for dims, pair, use_instead in (
+            (
+                dict(head_dim=128, v_head_dim=128, swa_head_dim=512),
+                r"\(512, 512\)",
+                "trtllm_mha",
+            ),
+            (
+                dict(head_dim=512, v_head_dim=256, swa_head_dim=256),
+                r"\(512, 256\)",
+                "triton",
+            ),
         ):
             args = self._make_args("fa4", **dims)
-            with self.subTest(**dims), self.assertRaisesRegex(ValueError, "512"):
+            with (
+                self.subTest(**dims),
+                self.assertRaisesRegex(
+                    ValueError,
+                    rf"v_head_dim\) {pair}:.*--attention-backend {use_instead}\.$",
+                ),
+            ):
                 self._handle(args, self.SM100)
 
-    def test_allowed_cases(self):
+    def test_not_rejected_here(self):
         cases = {
-            "trtllm_mha on SM100": (self.SM100, "trtllm_mha", self.GEMMA4_DIMS, False),
-            "fa4 on SM90 (hd512 is supported)": (
-                self.SM90,
+            "trtllm_mha on SM100": (self.SM100, "trtllm_mha", {}),
+            "fa4 on SM90, which serves hd512": (self.SM90, "fa4", {}),
+            "absorbed MLA on SM100": (self.SM100, "fa4", dict(mla=True)),
+            # fa4 builds TritonAttnBackend(dllm_fa4=True), whose hd512 kernel
+            # takes separate K and V; not the standard paged path.
+            "DiffusionGemma on SM100": (
+                self.SM100,
                 "fa4",
-                self.GEMMA4_DIMS,
-                False,
+                dict(architecture="DiffusionGemmaForBlockDiffusion"),
             ),
-            "absorbed MLA on SM100": (self.SM100, "fa4", self.GEMMA4_DIMS, True),
-            "hd256 on SM100": (
+            # hd256 has its own known fa4 failure on SM100 (seqused_k); not this check.
+            "hd256 on SM100 is not rejected here": (
                 self.SM100,
                 "fa4",
                 dict(head_dim=256, v_head_dim=256, swa_head_dim=256),
-                False,
             ),
         }
-        for label, (platform, backend, dims, mla) in cases.items():
+        for label, (platform, backend, fields) in cases.items():
             with self.subTest(label):
-                self._handle(self._make_args(backend, **dims, mla=mla), platform)
+                fields = {**self.GEMMA4_DIMS, **fields}
+                self._handle(self._make_args(backend, **fields), platform)
 
 
 class TestContextParallelServerArgs(CustomTestCase):

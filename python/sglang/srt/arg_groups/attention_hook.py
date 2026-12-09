@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    trtllm_gen_mha_serves_head_dims,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
@@ -113,19 +114,33 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         )
 
 
+def _fa4_runs_standard_paged_path(
+    model_config: Any, dllm_algorithm: str | None
+) -> bool:
+    # Mirrors create_flashattention_v4_backend: these dLLM models get their own backend.
+    architectures = model_config.hf_config.architectures or []
+    return "DiffusionGemmaForBlockDiffusion" not in architectures and not (
+        "NemotronLabsDiffusionModel" in architectures and dllm_algorithm is not None
+    )
+
+
 def _check_fa4_sm100_head_dims(model_config: Any) -> None:
     hd512_pairs = fa4_sm100_hd512_pairs(model_config)
-    if hd512_pairs:
-        # trtllm-gen ships SM100/SM103 kernels only.
-        fallback = "trtllm_mha" if get_platform().is_sm100 else "triton"
-        raise ValueError(
-            "The fa4 attention backend cannot run non-MLA attention with "
-            "(head_dim, v_head_dim) "
-            f"{', '.join(map(str, hd512_pairs))} on SM100/SM103/SM110: "
-            "its standard forward cannot fit S and O for head_dim_v 512 in tensor "
-            "memory, and its head_dim 512 kernel is absorbed MLA, which needs K == V. "
-            f"Use --attention-backend {fallback}, the default for these models here."
-        )
+    if not hd512_pairs:
+        return
+    # Same rule as _sm100_mha_backend; trtllm-gen ships SM100/SM103 kernels only.
+    use_instead = (
+        "trtllm_mha"
+        if get_platform().is_sm100 and trtllm_gen_mha_serves_head_dims(model_config)
+        else "triton"
+    )
+    raise ValueError(
+        "The standard FA4 paged path (attention backend fa4) has no SM100/SM103/SM110 "
+        "kernel for non-MLA (head_dim, v_head_dim) "
+        f"{', '.join(map(str, hd512_pairs))}: head_dim_v 512 does not fit S and O "
+        "in tensor memory, and other pairs with a 512 side fail its head-dim check. "
+        f"Use --attention-backend {use_instead}."
+    )
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -264,6 +279,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         "fa4" in (prefill_backend, decode_backend)
         and get_platform().is_sm100_or_sm110
         and not use_mla_backend(server_args)
+        and _fa4_runs_standard_paged_path(model_config, cfg.dllm_algorithm)
     ):
         _check_fa4_sm100_head_dims(model_config)
 
