@@ -5,8 +5,9 @@ This directory is a modified copy of `flash_attn/cute/` from
 
 - **Upstream base:** `fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a` (2026-06-10,
   "Fix SM100 FP8 fwd with cutlass-dsl >=4.5.2 (MmaF8F6F4Op)", Dao-AILab/flash-attention#2640).
-- **Vendored in:** sgl-project/sglang#31681 (2026-07-20). It has not been re-synced
-  with upstream since; later changes were made directly in this copy.
+  This is the closest upstream commit, inferred by minimum normalized diff (below).
+- **Vendored in:** sgl-project/sglang#31681 (2026-07-20). No later upstream sync was
+  found; later changes were made directly in this copy.
 - **How the base was found:** this tree and its #31681 snapshot were each compared
   with every upstream commit touching `flash_attn/cute/` (2026-02 to 2026-10 for
   the snapshot, 2026-04 to 2026-12 for this tree),
@@ -53,7 +54,8 @@ from a different formatter are noted as such.
 - `mask.py` (9): `enable_r2p_optimization` switch.
 - `named_barrier.py` (11): barriers for SM90 FP8 KV dequant.
 - `paged_kv.py` (138): zero-size page tables and SM90 paged-KV fixes.
-- `sm100_hd256_2cta_fmha_forward.py` (68): bias and strided inputs.
+- `sm100_hd256_2cta_fmha_forward.py` (68): bias arguments accepted and rejected;
+  strided inputs.
 - `softmax.py` (29): sink handling for fully masked split rows; external row max.
 - `testing.py` (47): fake-mode helpers.
 - `utils.py` (162): FP8 e4m3 helpers and misc.
@@ -63,7 +65,12 @@ Identical to the base after normalization: `ampere_helpers.py`, `copy_utils.py`,
 `cute_dsl_ptxas.py`, `fa_logging.py`, `fast_math.py`, `pipeline.py`,
 `seqlen_info.py`, `topk_gather_kv.py`.
 
-Upstream files at the base that are not vendored: the backward kernels
-(`flash_bwd*.py`, `sm100_hd256_2cta_fmha_backward*.py`), `flash_fwd_sm120.py`
-(SGLang keeps its own SM12x kernels elsewhere), and the benchmark, autotune and
-block-sparsity-compute helpers.
+Upstream `.py` files at the base that are not vendored: the backward kernels
+(`flash_bwd.py`, `flash_bwd_postprocess.py`, `flash_bwd_preprocess.py`,
+`flash_bwd_sm90.py`, `flash_bwd_sm100.py`, `flash_bwd_sm120.py`,
+`sm100_hd256_2cta_fmha_backward*.py`), `flash_fwd_sm120.py` (SGLang keeps its own
+SM12x kernels elsewhere), `barrier.py`, `cache_utils.py` (upstream's JIT cache;
+`interface.py` uses SGLang's `sglang.kernels.jit.cute_aot_cache` instead),
+`sm90_config_search.py`,
+`compute_block_sparsity.py`, `benchmark.py`, `benchmark_flash_attention_fp8.py` and
+`bench_utils.py`.
