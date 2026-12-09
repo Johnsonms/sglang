@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 import tqdm
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import get_exec, get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -31,6 +34,30 @@ def warmup(name: str, *, rust_server: bool = False):
         return fn
 
     return decorator
+
+
+FA4_UPSTREAM_PREFILL_WARMUP = "fa4_upstream_prefill"
+
+
+def server_warmup_names(warmups: Optional[str]) -> List[str]:
+    """--warmups as a list, plus the warmups the configuration implies.
+
+    With SGLANG_FA4_IMPL=upstream and an fa4 text attention backend, the
+    flash-attn-4 package JIT-compiles a kernel the first time it meets a new
+    variant; fa4_upstream_prefill makes the server meet the prefill variants
+    before it accepts requests (their binaries then persist in the package's
+    JIT cache).
+    """
+    names = warmups.split(",") if warmups is not None else []
+    kernel = get_exec().kernel
+    uses_fa4 = "fa4" in (kernel.attention_backend, kernel.prefill_attention_backend)
+    if (
+        uses_fa4
+        and envs.SGLANG_FA4_IMPL.get() == "upstream"
+        and FA4_UPSTREAM_PREFILL_WARMUP not in names
+    ):
+        names.append(FA4_UPSTREAM_PREFILL_WARMUP)
+    return names
 
 
 async def execute_warmups(
@@ -167,3 +194,51 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup(FA4_UPSTREAM_PREFILL_WARMUP)
+async def fa4_upstream_prefill(
+    disaggregation_mode: str, tokenizer_manager: TokenizerManager
+):
+    """Run the prefill shapes whose FA4 kernel variants serving can reach.
+
+    flash-attn-4 picks a kernel configuration from the batch (request count,
+    longest request, total tokens), and some model paths only run for large
+    eager extend batches (e.g. the DeepSeek MLA MHA prefill above the
+    prefill CUDA-graph size). Each step sends n concurrent prompts that fill
+    a quarter, half or all of one prefill chunk. A final prompt of two full
+    chunks runs its second chunk eagerly with the first as cached prefix
+    (DeepSeek's chunked-prefix MHA: causal attention with LSE plus
+    non-causal attention over the prefix). The variants that serving with
+    long prompts reaches are then compiled here, not on the request path.
+    """
+    chunk = get_schedule().chunked_prefill_size
+    if chunk is None or chunk <= 0:
+        chunk = get_schedule().max_prefill_tokens
+    max_len = tokenizer_manager.max_req_len - 2
+    vocab = max(2, min(tokenizer_manager.model_config.vocab_size, 2**15))
+    rng = np.random.default_rng(0)
+
+    async def run(lengths):
+        async def one(length):
+            req = GenerateReqInput(
+                input_ids=rng.integers(1, vocab, size=length).tolist(),
+                sampling_params={"max_new_tokens": 1, "temperature": 0.0},
+            )
+            if disaggregation_mode != "null":
+                req.bootstrap_room = 0
+                req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+            await tokenizer_manager.generate_request(req, None).__anext__()
+
+        await asyncio.gather(*(one(n) for n in lengths))
+
+    steps = []
+    for total in (chunk // 4, chunk // 2, chunk):
+        for n in (1, 2, 4):
+            length = min(total // n, max_len)
+            if length >= 16:
+                steps.append([length] * n)
+    if min(2 * chunk, max_len) > chunk:
+        steps.append([min(2 * chunk, max_len)])
+    for lengths in tqdm.tqdm(steps, desc="Warmup FA4 upstream prefill"):
+        await run(lengths)

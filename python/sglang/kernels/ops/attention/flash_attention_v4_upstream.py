@@ -8,6 +8,8 @@ the vendored copy otherwise. The default, "vendored", never imports the package.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from collections import Counter
 from functools import cache
 from typing import Callable, Optional
@@ -20,6 +22,11 @@ logger = logging.getLogger(__name__)
 
 IMPL_VENDORED = "vendored"
 IMPL_UPSTREAM = "upstream"
+
+# flash-attn-4's persistent JIT cache switch and directory, read once when
+# flash_attn.cute is imported; the package default is off (memory-only cache).
+UPSTREAM_JIT_CACHE_ENV = "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED"
+UPSTREAM_JIT_CACHE_DIR_ENV = "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"
 
 # (impl, reason) -> number of wrapper calls; CUDA-graph replays are not counted.
 _route_counts: Counter = Counter()
@@ -35,9 +42,29 @@ def _requested_impl() -> str:
     return impl
 
 
+def _enable_upstream_jit_cache() -> None:
+    """Turn on flash-attn-4's persistent JIT cache before the package imports.
+
+    Unless the user set the switch, the cache goes on, in a directory under
+    SGLANG_CACHE_DIR unless the user chose one. Without it every server start
+    recompiles each kernel variant, and a variant first met by traffic
+    compiles on the request path. The vendored copy keeps its own persistent
+    cache (SGLANG_CUTE_AOT_CACHE_DIR), so this matches it.
+    """
+    if "flash_attn.cute" in sys.modules or UPSTREAM_JIT_CACHE_ENV in os.environ:
+        return
+    from sglang.srt.environ import _default_cache_subdir
+
+    os.environ[UPSTREAM_JIT_CACHE_ENV] = "1"
+    os.environ.setdefault(
+        UPSTREAM_JIT_CACHE_DIR_ENV, _default_cache_subdir("flash_attn_cute")
+    )
+
+
 @cache
 def _upstream_module():
     """flash_attn.cute.interface from the installed package, or None if absent."""
+    _enable_upstream_jit_cache()
     try:
         from flash_attn.cute import interface
     except ImportError as e:
@@ -47,7 +74,14 @@ def _upstream_module():
             e,
         )
         return None
-    logger.info("FA4 upstream package: %s", _upstream_version())
+    logger.info(
+        "FA4 upstream package: %s, %s=%s, %s=%s",
+        _upstream_version(),
+        UPSTREAM_JIT_CACHE_ENV,
+        os.environ.get(UPSTREAM_JIT_CACHE_ENV, "<unset>"),
+        UPSTREAM_JIT_CACHE_DIR_ENV,
+        os.environ.get(UPSTREAM_JIT_CACHE_DIR_ENV, "<package default>"),
+    )
     return interface
 
 
