@@ -105,6 +105,9 @@ def upstream_unsupported_reason(
             return "fp8_non_sm100"
     if qv is not None and arch // 10 not in (10, 11):
         return "qv_non_sm100"
+    if arch // 10 == 9 and q.shape[-1] > 256:
+        # Vendored-only: hd512 on SM90 (Gemma-4 global layers).
+        return "hd512_sm90"
     if _batch_invariant():
         # The batch-invariant switch is a vendored module global.
         return "batch_invariant"

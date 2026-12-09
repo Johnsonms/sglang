@@ -107,6 +107,10 @@ class TestFa4RoutingDecision(CustomTestCase):
                 routing.select_impl(**_features(fp8, descale_given=True)),
                 ("vendored", "fp8_non_sm100"),
             )
+            hd512 = torch.empty(4, 2, 512, dtype=torch.bfloat16, device="cuda")
+            self.assertEqual(
+                routing.select_impl(**_features(hd512)), ("vendored", "hd512_sm90")
+            )
 
 
 @unittest.skipUnless(_has_upstream_package(), "flash-attn-4 not installed")
