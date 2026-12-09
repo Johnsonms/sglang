@@ -1,6 +1,7 @@
 import contextlib
 import types
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -8,7 +9,9 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.gemma3_mm import Gemma3ForConditionalGeneration
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import (
     is_sm90_supported,
@@ -17,8 +20,12 @@ from sglang.srt.utils.device import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DENSE_ATOL,
+    DENSE_RTOL,
     DenseAttentionCase,
     build_dense_attention_fixture,
+    dense_attention_reference_with_custom_mask,
+    expected_dense_fixture_output,
     run_dense_attention_case,
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
@@ -484,6 +491,139 @@ class TestTRTLLMMHAPage128TrtllmGen(CustomTestCase):
                 hidden_size=self.HIDDEN_SIZE,
                 max_context_len=self.MAX_CONTEXT_LEN,
             )
+
+
+@unittest.skipIf(
+    not torch.cuda.is_available()
+    or not is_flashinfer_available()
+    or not is_sm100_supported(),
+    "CUDA + FlashInfer TRT-LLM-GEN (SM100) are required",
+)
+class TestTRTLLMMHAImageWindows(CustomTestCase):
+    """Gemma 3 image ranges through the trtllm-gen context kernel.
+
+    Gemma 3 builds forward_metadata.image_token_ranges; the backend turns them
+    into per-token K/V windows (variable_window_token_starts / _ends) for the
+    real kernel. Each case batches several requests with cached prefixes and
+    compares against a dense reference: causal, plus every image that lies
+    wholly in this extend seen whole by its rows. An image running past the
+    extend (a chunk end) stays causal.
+    """
+
+    # The variable-window kernels exist for head dims 128 and 256.
+    HEAD_DIM = 128
+    HIDDEN_SIZE = 256
+
+    # (name, prefix_lens, extend_lens, absolute inclusive image spans per
+    # request, sliding window or None)
+    CASES = (
+        (
+            "two_requests_prefix_and_none",
+            (24, 0),
+            (40, 30),
+            (((30, 45), (50, 60)), ((3, 20),)),
+            None,
+        ),
+        (
+            "sliding_window_shorter_than_an_image",
+            (24, 0),
+            (40, 30),
+            (((30, 45), (50, 60)), ((3, 20),)),
+            8,
+        ),
+        (
+            "text_only_request_between",
+            (16, 8, 0),
+            (20, 12, 33),
+            (((18, 25),), (), ((0, 9), (12, 31))),
+            None,
+        ),
+        (
+            "chunk_end_inside_an_image",
+            (0, 32),
+            (24, 20),
+            (((4, 30),), ((36, 44),)),
+            None,
+        ),
+    )
+
+    @staticmethod
+    def _ranges_and_masks(prefix_lens, extend_lens, spans):
+        batch = SimpleNamespace(
+            extend_seq_lens_cpu=list(extend_lens),
+            extend_prefix_lens_cpu=list(prefix_lens),
+            mm_inputs=[
+                (
+                    SimpleNamespace(
+                        mm_items=[
+                            SimpleNamespace(is_image=lambda: True, offsets=list(s))
+                        ]
+                    )
+                    if s
+                    else None
+                )
+                for s in spans
+            ],
+        )
+        ranges = Gemma3ForConditionalGeneration._build_image_token_ranges(
+            forward_batch=batch, device="cuda"
+        )
+        masks = []
+        for prefix, length, req_spans in zip(prefix_lens, extend_lens, spans):
+            pos = torch.arange(prefix, prefix + length)[:, None]
+            keys = torch.arange(prefix + length)[None, :]
+            mask = keys <= pos
+            for begin, end in req_spans:
+                if begin >= prefix and end < prefix + length:
+                    mask |= (
+                        (pos >= begin) & (pos <= end) & (keys >= begin) & (keys <= end)
+                    )
+            masks.append(mask)
+        return ranges, masks
+
+    def test_image_windows_match_dense_reference(self):
+        for name, prefix_lens, extend_lens, spans, window in self.CASES:
+            with self.subTest(case=name):
+                case = DenseAttentionCase(
+                    name=f"trtllm_gen_image_{name}",
+                    backend="trtllm_mha",
+                    forward_mode=ForwardMode.EXTEND,
+                    num_heads=4,
+                    num_kv_heads=2,
+                    page_size=16,
+                    prefix_lens=prefix_lens,
+                    extend_lens=extend_lens,
+                    sliding_window_size=window,
+                )
+                ranges, masks = self._ranges_and_masks(prefix_lens, extend_lens, spans)
+                fixture = build_dense_attention_fixture(
+                    self, case, head_dim=self.HEAD_DIM, hidden_size=self.HIDDEN_SIZE
+                )
+                backend = fixture.backend
+                with (
+                    torch.no_grad(),
+                    forward_context(ForwardContext(attn_backend=backend)),
+                ):
+                    backend.init_forward_metadata(fixture.forward_batch)
+                    backend.forward_metadata.image_token_ranges = ranges
+                    actual = fixture.actual_module(
+                        fixture.input_hidden, fixture.forward_batch
+                    )
+                expected = dense_attention_reference_with_custom_mask(
+                    fixture.reference_module,
+                    case,
+                    fixture.prefix_hidden,
+                    fixture.input_hidden,
+                    [m.to(actual.device) for m in masks],
+                )
+                torch.testing.assert_close(
+                    actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL
+                )
+                # The images change the answer: a causal result would be wrong.
+                causal = expected_dense_fixture_output(fixture)
+                self.assertFalse(
+                    torch.allclose(actual, causal, atol=DENSE_ATOL, rtol=DENSE_RTOL)
+                )
 
 
 class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
