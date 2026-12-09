@@ -812,7 +812,10 @@ def _fwd_kernel(
             final_mask &= mask_non_causal
 
         if SLIDING_WINDOW_SIZE > 0:
-            if not IS_CAUSAL:
+            # A model mask (causal=False only to read past the tile diagonal)
+            # already bounds keys on the right, e.g. at an image end; apply
+            # only the left window bound to it.
+            if not IS_CAUSAL and not USE_CUSTOM_MASK:
                 window_mask = (
                     (cur_block_m * BLOCK_M + offs_m[:, None])
                     <= (start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE)
