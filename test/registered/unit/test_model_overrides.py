@@ -1772,6 +1772,12 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
+    def test_asymmetric_kv_with_hd512_falls_back_to_triton(self):
+        # fa4 rejects hd512 on SM100 at startup and trtllm_mha needs equal K/V widths.
+        self.assertEqual(
+            self._default(_sm100_head_dim_model_config(512, 256)), "triton"
+        )
+
 
 class TestStep5Overrides(CustomTestCase):
     def _overrides(self, **options):
