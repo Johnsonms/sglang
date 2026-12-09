@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionMetadata,
 )
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import gemma3_mm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -167,6 +168,88 @@ class TestGemma3ImageTokenRanges(CustomTestCase):
             self.assertEqual(backend.flash_attn_varlen_func(ver=4), "fa4_varlen")
             self.assertEqual(backend.flash_attn_with_kvcache(ver=3), "fa3_kvcache")
         load.assert_called_once()
+
+
+def _batch(lengths, prefixes, mm_items):
+    return SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=len(lengths),
+        extend_seq_lens_cpu=lengths,
+        extend_prefix_lens_cpu=prefixes,
+        extend_seq_lens=torch.tensor(lengths),
+        extend_prefix_lens=torch.tensor(prefixes),
+        mm_inputs=[
+            None if items is None else SimpleNamespace(mm_items=items)
+            for items in mm_items
+        ],
+    )
+
+
+def _causal(length, prefix):
+    return torch.ones(length, prefix + length, dtype=torch.bool).tril(diagonal=prefix)
+
+
+def _triton_backend():
+    backend = TritonAttnBackend.__new__(TritonAttnBackend)
+    backend.forward_metadata = SimpleNamespace(custom_mask=None, mask_indptr=None)
+    return backend
+
+
+def _prepare(attn_backend, batch):
+    with patch.object(gemma3_mm, "get_attn_backend", return_value=attn_backend):
+        Gemma3.prepare_attn_masks(
+            Gemma3.__new__(Gemma3),
+            forward_batch=batch,
+            input_ids=torch.zeros(1, dtype=torch.long),
+            mask_dtype=torch.bool,
+        )
+
+
+class TestGemma3TritonImageMask(CustomTestCase):
+    def _masks(self, batch):
+        backend = _triton_backend()
+        _prepare(backend, batch)
+        flat = backend.forward_metadata.custom_mask
+        indptr = backend.forward_metadata.mask_indptr
+        return [
+            flat[indptr[i] : indptr[i + 1]].view(length, prefix + length)
+            for i, (length, prefix) in enumerate(
+                zip(batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu)
+            )
+        ]
+
+    def test_dense_mask_matches_the_reference_for_whole_images(self):
+        batch = _batch(
+            [r["length"] for r in REQUESTS],
+            [r["prefix"] for r in REQUESTS],
+            [
+                None if r["images"] is None else [_image_item(r["images"])]
+                for r in REQUESTS
+            ],
+        )
+        for r, mask in zip(REQUESTS, self._masks(batch)):
+            ref = _hf_allowed(r["prefix"] + r["length"], r["images"])[r["prefix"] :]
+            split = [s for s in r["images"] or [] if s[0] < r["prefix"] <= s[1]]
+            if split:
+                self.assertTrue(torch.equal(mask, _causal(r["length"], r["prefix"])))
+                continue
+            self.assertTrue(torch.equal(mask, ref), r)
+
+    def test_split_and_cached_images_stay_causal(self):
+        # One image straddles the cached prefix, one runs past this chunk,
+        # and one lies wholly in the cached prefix; the range path agrees.
+        batch = _batch([4], [4], [[_image_item([(0, 2), (3, 5), (7, 9)])]])
+        (mask,) = self._masks(batch)
+        self.assertTrue(torch.equal(mask, _causal(4, 4)))
+        ranges = Gemma3._build_image_token_ranges(forward_batch=batch, device="cpu")
+        self.assertEqual(ranges.tolist(), [[-1, -1]] * 4)
+
+    def test_first_chunk_of_a_split_image_stays_causal(self):
+        # The chunk holds abs 0..3 of an image at abs 1..6: query 1 must not
+        # read key 3 (it did when only the image start was checked).
+        batch = _batch([4], [0], [[_image_item([(1, 6)])]])
+        (mask,) = self._masks(batch)
+        self.assertTrue(torch.equal(mask, _causal(4, 0)))
 
 
 if __name__ == "__main__":
