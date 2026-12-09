@@ -251,6 +251,7 @@ class FlashAttentionBackend(AttentionBackend):
         # extra metadata for handling speculative decoding topk > 1, extended draft decode and verify
         self.forward_metadata_spec_decode_expand: FlashAttentionMetadata = None
         self.device = model_runner.device
+        self._fa4_unit_descale = torch.ones((), dtype=torch.float32, device=self.device)
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
         # Pool refs — captured at construction so they survive deletion of the
@@ -387,6 +388,20 @@ class FlashAttentionBackend(AttentionBackend):
                 "KV cache or the fa3 backend."
             )
         if (
+            self.fa_impl_ver == 4
+            and device_capability[0] == 10
+            and self.kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and not self.kv_cache_is_mxfp8
+            and model_runner.dtype != torch.bfloat16
+        ):
+            # FA4 writes BF16 for FP8 Q/K/V and refuses another 16-bit output.
+            raise ValueError(
+                f"FA4 with a {self.kv_cache_dtype_str} KV cache on SM100 returns "
+                f"BF16 attention output, but the model runs in {model_runner.dtype}. "
+                "Use --dtype bfloat16, a BF16 KV cache, or --attention-backend "
+                "trtllm_mha."
+            )
+        if (
             self.fa3_upgrades_to_fa4
             and self.kv_cache_dtype != torch.bfloat16
             and not self.fa4_casts_fp8_kv
@@ -508,6 +523,15 @@ class FlashAttentionBackend(AttentionBackend):
             if k_descale.shape[0] != batch:
                 kwargs["k_descale"] = k_descale[:1].expand(batch, -1)
                 kwargs["v_descale"] = kwargs["v_descale"][:1].expand(batch, -1)
+        if (
+            ver == 4
+            and k_descale is not None
+            and kwargs.get("q_descale") is None
+            and kwargs["q"].dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        ):
+            # The vendored SM100 FA4 rebuilds its descales positionally, so k/v alone
+            # land in the Q/K slots (fixed upstream in Dao-AILab/flash-attention 2a92225a).
+            kwargs["q_descale"] = self._fa4_unit_descale.expand_as(kwargs["k_descale"])
         return self._fa_kernels[ver][1](*args, **kwargs)
 
     def _ver_for(self, layer: RadixAttention, *, needs_fa4: bool = False) -> int:
@@ -1888,9 +1912,15 @@ class FlashAttentionBackend(AttentionBackend):
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
-        quantize_q = (
-            not fa4_casts_kv and layer.head_dim <= 256 and (not is_prefill or ver != 4)
-        )
+        quantize_q = not fa4_casts_kv and layer.head_dim <= 256
+        if quantize_q and is_prefill and ver == 4:
+            # FA4 takes Q in the K/V dtype and reads the FP8 cache on SM100 only; the
+            # skip-KV-cache and MLA MHA prefills attend the batch's BF16 k/v instead.
+            quantize_q = (
+                self.device_capability[0] == 10
+                and not self.fa_skip_kv_cache
+                and not self.use_mla
+            )
         if (fa4_casts_kv or quantize_q) and layer.k_scale is not None:
             descale_shape = (logical_batch_size, kv_head_num)
             k_descale = layer.k_scale.expand(descale_shape)

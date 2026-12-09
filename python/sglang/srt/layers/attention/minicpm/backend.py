@@ -650,6 +650,9 @@ class MiniCPMSparseBackend(AttentionBackend):
                 )
 
         metadata = self.forward_metadata
+        # The top-k selector scores against compressed keys in the model dtype;
+        # only the attention call takes the Q that matches the KV cache.
+        selector_q = q
         q, q_rope, k_rope, k_descale, v_descale = (
             self.flash_attn_backend.prepare_paged_mha_query(
                 q,
@@ -665,7 +668,9 @@ class MiniCPMSparseBackend(AttentionBackend):
         page_table = metadata.base.page_table
 
         if metadata.sparse_bs_list:
-            q_reshaped = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            q_reshaped = selector_q.contiguous().view(
+                -1, layer.tp_q_head_num, layer.head_dim
+            )
             topk_idx = self.get_topk_for_sparse(
                 query_states=q_reshaped,
                 key_states=k,
