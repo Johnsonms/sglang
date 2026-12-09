@@ -183,6 +183,45 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
                 self.assertEqual(k_descale is not None, quantized and has_scale)
                 self.assertEqual(v_descale is not None, quantized and has_scale)
 
+    def test_minicpm_sparse_prefill_selects_top_k_with_the_model_dtype_query(self):
+        """BUG REGRESSION. MiniCPM-SALA sparse prefill scores Q against compressed
+        keys in the model dtype. FA4 prefill on SM100 now quantizes Q for an
+        fp8 cache, and that FP8 Q must reach only the attention call, not the
+        top-k selector."""
+        from sglang.srt.layers.attention.minicpm.backend import MiniCPMSparseBackend
+
+        fa_backend = _backend()
+        fa_backend.kv_cache_dtype = torch.float8_e4m3fn
+        fa_backend.fa_impl_ver = 4
+        fa_backend.device_capability = (10, 0)
+        fa_backend.fa_skip_kv_cache = False
+        backend = MiniCPMSparseBackend.__new__(MiniCPMSparseBackend)
+        backend.flash_attn_backend = fa_backend
+        backend.forward_metadata = SimpleNamespace(
+            base=SimpleNamespace(page_table=torch.zeros(1, 1, dtype=torch.int32)),
+            sparse_bs_list=[0],
+        )
+        layer = SimpleNamespace(
+            is_cross_attention=False,
+            sliding_window_size=None,
+            tp_q_head_num=16,
+            tp_k_head_num=1,
+            head_dim=128,
+            k_scale=None,
+            v_scale=None,
+        )
+        forward_batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, batch_size=1)
+        q = torch.ones(2, 16 * 128, dtype=torch.bfloat16)
+        selector = Mock(side_effect=RuntimeError("top-k called"))
+        with patch.object(backend, "get_topk_for_sparse", selector):
+            with self.assertRaisesRegex(RuntimeError, "top-k called"):
+                backend.forward_extend(
+                    q, None, None, layer, forward_batch, save_kv_cache=False
+                )
+        self.assertEqual(
+            selector.call_args.kwargs["query_states"].dtype, torch.bfloat16
+        )
+
 
 def _load_fa4_kernels(*, deterministic):
     batch_invariance = MagicMock()

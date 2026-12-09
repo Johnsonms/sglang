@@ -1580,8 +1580,11 @@ def test_flash_attn_hd256_noncontiguous_inputs(strided_input):
     torch.cuda.get_device_capability()[0] != 10,
     reason="The FA4 FP8 Q/K/V path runs on SM100 only.",
 )
+@pytest.mark.parametrize(
+    "fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"]
+)
 @pytest.mark.parametrize("q_len", [1, 96])
-def test_flash_attn_fp8_paged_kv_descales_without_q_descale(q_len):
+def test_flash_attn_fp8_paged_kv_descales_without_q_descale(q_len, fp8_dtype):
     """FP8 Q/K/V against a paged cache with k/v descales and no q_descale, as the
     FA backend calls it. The kernel's descale tuple was rebuilt positionally, so
     a missing q_descale shifted k_descale into the Q slot and dropped v_descale."""
@@ -1589,13 +1592,11 @@ def test_flash_attn_fp8_paged_kv_descales_without_q_descale(q_len):
     batch, q_heads, kv_heads, d, page_size, seqlen = 3, 16, 4, 128, 128, 700
     pages = (seqlen + page_size - 1) // page_size
     cache_shape = (batch * pages, page_size, kv_heads, d)
-    k_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
-    v_cache = torch.randn(cache_shape, device="cuda").to(torch.float8_e4m3fn)
+    k_cache = torch.randn(cache_shape, device="cuda").to(fp8_dtype)
+    v_cache = torch.randn(cache_shape, device="cuda").to(fp8_dtype)
     page_table = torch.randperm(batch * pages, device="cuda", dtype=torch.int32)
     page_table = page_table.view(batch, pages)
-    q = (torch.randn(batch * q_len, q_heads, d, device="cuda") * 0.5).to(
-        torch.float8_e4m3fn
-    )
+    q = (torch.randn(batch * q_len, q_heads, d, device="cuda") * 0.5).to(fp8_dtype)
     cu_seqlens_q = torch.arange(
         0, (batch + 1) * q_len, q_len, device="cuda", dtype=torch.int32
     )
@@ -1630,7 +1631,8 @@ def test_flash_attn_fp8_paged_kv_descales_without_q_descale(q_len):
         scores.masked_fill_(mask[None], -torch.inf)
         ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
         err = (out[b * q_len : (b + 1) * q_len].float() - ref).abs().mean()
-        # FP8 rounding of P leaves ~7% mean error here; a misplaced descale >100%.
+        # FP8 rounding leaves ~3% (e4m3) / ~6% (e5m2) mean error; a misplaced
+        # descale ~35%.
         assert err < 0.2 * ref.abs().mean(), (b, err.item(), ref.abs().mean().item())
 
 

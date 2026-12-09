@@ -1866,6 +1866,7 @@ class FlashAttentionBackend(AttentionBackend):
             if is_swa_layer
             else (-1, -1)
         )
+        model_q_dtype = q.dtype
         q, q_rope, k_rope, fa_k_descale, fa_v_descale = self.prepare_paged_mha_query(
             q,
             q_rope,
@@ -1966,6 +1967,20 @@ class FlashAttentionBackend(AttentionBackend):
                     dtype=layer.out_dtype,
                     device=q.device,
                 )
+        # FA4 writes BF16 for an FP8 Q/K/V and refuses another 16-bit out buffer,
+        # so an FP16 model's output is converted after the call.
+        fp8_q_out_dtype = (
+            model_q_dtype
+            if ver == 4
+            and q.dtype != model_q_dtype
+            and model_q_dtype != torch.bfloat16
+            and not rel_bias_compact_decode
+            else None
+        )
+        fp8_q_graph_out = None
+        if fp8_q_out_dtype is not None and _fa_out is not None:
+            if _fa_out.dtype == fp8_q_out_dtype:
+                fp8_q_graph_out, _fa_out = _fa_out, None
 
         # Get the appropriate page table based on whether we're using local attention
         if use_local_attn:
@@ -2516,6 +2531,11 @@ class FlashAttentionBackend(AttentionBackend):
                     else:
                         o = result
 
+        if fp8_q_out_dtype is not None and o.dtype == torch.bfloat16:
+            if fp8_q_graph_out is not None:
+                o = fp8_q_graph_out.copy_(o.view_as(fp8_q_graph_out))
+            else:
+                o = o.to(fp8_q_out_dtype)
         o = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if return_lse:
             if extend_lse is None:
