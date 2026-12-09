@@ -213,10 +213,11 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         mask_dtype: torch.dtype,
     ):
         """Prepare attention masks for multimodal inputs."""
-        backend = get_attn_backend()
-        prefill_backend = getattr(backend, "prefill_backend", backend)
-        if not hasattr(prefill_backend, "forward_metadata"):
-            prefill_backend = backend
+        # Resolve the backend that runs this EXTEND through wrappers (hybrid
+        # prefill/decode, two-batch overlap), as Gemma 4 does. When TBO splits
+        # the batch, its children run with their own metadata and the images
+        # stay causal.
+        prefill_backend = get_attn_backend().resolve(ForwardMode.EXTEND)
         if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
             prefill_backend, "supports_image_token_ranges", False
         ):
@@ -229,15 +230,15 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                 prefill_backend.forward_metadata.image_token_ranges = ranges.to(
                     input_ids.device, non_blocking=True
                 )
-        elif isinstance(backend, TritonAttnBackend):
+        elif isinstance(prefill_backend, TritonAttnBackend):
             assert forward_batch.forward_mode == ForwardMode.EXTEND
             mask = self._build_triton_image_mask(
                 forward_batch, input_ids.device, mask_dtype
             )
             if mask is not None:
                 custom_mask, mask_indptr = mask
-                backend.forward_metadata.mask_indptr = mask_indptr
-                backend.forward_metadata.custom_mask = custom_mask
+                prefill_backend.forward_metadata.mask_indptr = mask_indptr
+                prefill_backend.forward_metadata.custom_mask = custom_mask
         elif is_xpu():
             # XPU takes a per extend-token image-block id (image index, -1 for
             # text); the sgl-kernel-xpu FMHA prefill turns it into bidirectional
@@ -245,9 +246,9 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
             # non-XPU builds are unaffected.
             from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
-            if isinstance(backend, XPUAttentionBackend):
+            if isinstance(prefill_backend, XPUAttentionBackend):
                 assert forward_batch.forward_mode == ForwardMode.EXTEND
-                backend.bidirectional_block_ids = self._build_xpu_image_block_ids(
+                prefill_backend.bidirectional_block_ids = self._build_xpu_image_block_ids(
                     forward_batch=forward_batch, device=input_ids.device
                 )
 

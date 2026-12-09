@@ -15,12 +15,15 @@ import torch
 
 from sglang.srt.layers.attention import flashattention_backend
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import gemma3_mm
 from sglang.srt.models.gemma3_mm import Gemma3ForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -273,6 +276,57 @@ class TestGemma3TritonImageMask(CustomTestCase):
         batch = _gemma3_batch(lengths=[4], prefixes=[0], mm_items=[[_image((1, 6))]])
         (mask,) = self._masks(batch)
         self.assertTrue(torch.equal(mask, _causal(4, 0)))
+
+
+def _tbo(primary):
+    backend = TboAttnBackend.__new__(TboAttnBackend)
+    backend.primary = primary
+    backend.children = []
+    return backend
+
+
+class TestGemma3MasksResolveThroughTbo(CustomTestCase):
+    """Under two-batch overlap get_attn_backend() is the TBO wrapper; the
+    mask goes to the primary backend that runs the EXTEND."""
+
+    def _prepare(self, attn_backend):
+        batch = _gemma3_batch(lengths=[4], prefixes=[0], mm_items=[[_image((1, 2))]])
+        batch.forward_mode = ForwardMode.EXTEND
+        with patch.object(gemma3_mm, "get_attn_backend", return_value=attn_backend):
+            Gemma3ForConditionalGeneration.prepare_attn_masks(
+                Gemma3ForConditionalGeneration,
+                batch,
+                torch.zeros(4, dtype=torch.int64),
+                mask_dtype=torch.bool,
+            )
+
+    def test_range_backend_behind_tbo_gets_the_ranges(self):
+        primary = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        primary.supports_image_token_ranges = True
+        primary.forward_metadata = SimpleNamespace(image_token_ranges=None)
+        self._prepare(_tbo(primary))
+        self.assertEqual(
+            primary.forward_metadata.image_token_ranges.tolist(),
+            [[-1, -1], [1, 2], [1, 2], [-1, -1]],
+        )
+
+    def test_fa4_behind_tbo_gets_the_ranges(self):
+        primary = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        primary.fa_impl_ver = 4
+        primary.forward_metadata = SimpleNamespace(image_token_ranges=None)
+        self._prepare(_tbo(primary))
+        self.assertIsNotNone(primary.forward_metadata.image_token_ranges)
+
+    def test_triton_behind_tbo_gets_the_dense_mask(self):
+        primary = TritonAttnBackend.__new__(TritonAttnBackend)
+        primary.forward_metadata = SimpleNamespace(custom_mask=None, mask_indptr=None)
+        self._prepare(_tbo(primary))
+        expected = _causal(4, 0)
+        expected[1:3, 1:3] = True
+        self.assertTrue(
+            torch.equal(primary.forward_metadata.custom_mask, expected.flatten())
+        )
+        self.assertEqual(primary.forward_metadata.mask_indptr.tolist(), [0, 16])
 
 
 if __name__ == "__main__":
