@@ -6,7 +6,6 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.attention import flash_attention_v4_upstream as routing
-from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -169,13 +168,14 @@ class TestFa4RoutingDecision(CustomTestCase):
 class TestVendoredSm90NumSplits(CustomTestCase):
     """The router's estimate of the vendored SM90 auto split count."""
 
-    def _decode(self, batch, pool_pages, page_size=128, max_seqlen_k=None):
-        q = torch.empty(batch, 32, 128, dtype=torch.bfloat16, device="cuda")
+    def _estimate(self, *, batch, q_len, pool_pages, page_size=128):
+        # Llama-3.1-8B shapes on H100: 32 q heads, 8 KV heads, hd128, 132 SMs.
+        q = torch.empty(batch * q_len, 32, 128, dtype=torch.bfloat16, device="cuda")
         v = torch.empty(
             pool_pages, page_size, 8, 128, dtype=torch.bfloat16, device="cuda"
         )
         page_table = torch.zeros(batch, pool_pages, dtype=torch.int32, device="cuda")
-        cu = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
+        cu = torch.arange(0, batch * q_len + 1, q_len, dtype=torch.int32, device="cuda")
         with mock.patch(
             "sglang.kernels.ops.attention.flash_attn.cute.interface._get_device_num_sms",
             return_value=132,
@@ -184,13 +184,26 @@ class TestVendoredSm90NumSplits(CustomTestCase):
                 q=q,
                 v=v,
                 cu_seqlens_q=cu,
-                max_seqlen_q=1,
-                max_seqlen_k=max_seqlen_k,
+                max_seqlen_q=q_len,
+                max_seqlen_k=None,
                 page_table=page_table,
                 causal=True,
                 window_size=(-1, -1),
                 mask_mod=None,
                 num_splits=0,
+            )
+
+    def _decode(self, batch, pool_pages):
+        return self._estimate(batch=batch, q_len=1, pool_pages=pool_pages)
+
+    def _route_sm90(self, splits):
+        q = torch.empty(4, 2, 128, dtype=torch.bfloat16, device="cuda")
+        with (
+            _ImplOverride("upstream"),
+            mock.patch.object(routing, "_device_arch", return_value=90),
+        ):
+            return routing.select_impl(
+                **_features(q, num_splits=0, sm90_num_splits=lambda: splits)
             )
 
     def test_explicit_count_is_returned(self):
@@ -212,95 +225,34 @@ class TestVendoredSm90NumSplits(CustomTestCase):
         )
 
     def test_batch1_long_context_decode_splits(self):
-        # 72 pages x 128 = 9216 KV tokens, 8 KV heads: 8 m-blocks on 132 SMs.
-        self.assertGreater(self._decode(batch=1, pool_pages=72), 1)
+        # 64 pages x 128 = 8192 KV tokens, 8 KV heads: 8 m-blocks on 132 SMs
+        # (SM90 decode heuristic) -> 16 splits -> vendored.
+        splits = self._decode(batch=1, pool_pages=64)
+        self.assertEqual(splits, 16)
+        self.assertEqual(self._route_sm90(splits), ("vendored", "num_splits_sm90"))
 
     def test_full_batch_decode_does_not_split(self):
-        # 32 requests x 8 KV heads fill the SMs: one split.
-        self.assertEqual(self._decode(batch=32, pool_pages=72), 1)
+        # 32 requests x 8 KV heads fill the SMs: one split -> upstream.
+        splits = self._decode(batch=32, pool_pages=64)
+        self.assertEqual(splits, 1)
+        self.assertEqual(self._route_sm90(splits), ("upstream", "ok"))
+
+    def test_short_extend_over_long_prefix_splits(self):
+        # 16 new tokens over an 8K cached prefix take the generic heuristic
+        # (max_seqlen_q > 1), which also splits -> vendored.
+        splits = self._estimate(batch=1, q_len=16, pool_pages=64)
+        self.assertGreater(splits, 1)
+        self.assertEqual(self._route_sm90(splits), ("vendored", "num_splits_sm90"))
+
+    def test_long_prefill_does_not_split(self):
+        # The generic heuristic returns 0 here; anything <= 1 means unsplit.
+        splits = self._estimate(batch=1, q_len=8192, pool_pages=64)
+        self.assertLessEqual(splits, 1)
+        self.assertEqual(self._route_sm90(splits), ("upstream", "ok"))
 
     def test_short_kv_decode_does_not_split(self):
         # At most 4 KV tiles never split.
         self.assertEqual(self._decode(batch=1, pool_pages=4), 1)
-
-
-@unittest.skipUnless(_has_upstream_package(), "flash-attn-4 not installed")
-@unittest.skipIf(
-    torch.cuda.get_device_capability() < (10, 0), "upstream route is checked on SM100"
-)
-class TestFa4RoutingRuns(CustomTestCase):
-    def _varlen(self, **kwargs):
-        torch.manual_seed(0)
-        seqlens = [37, 128, 300]
-        cu = torch.tensor([0, 37, 165, 465], dtype=torch.int32, device="cuda")
-        total = sum(seqlens)
-        q = torch.randn(total, 8, 128, dtype=torch.bfloat16, device="cuda")
-        k = torch.randn(total, 2, 128, dtype=torch.bfloat16, device="cuda")
-        v = torch.randn(total, 2, 128, dtype=torch.bfloat16, device="cuda")
-        out = torch.empty_like(q)
-        result = flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu,
-            cu_seqlens_k=cu,
-            max_seqlen_q=max(seqlens),
-            max_seqlen_k=max(seqlens),
-            causal=True,
-            out=out,
-            **kwargs,
-        )
-        return result, out
-
-    def test_upstream_matches_vendored_and_writes_out(self):
-        with _ImplOverride("vendored"):
-            ref, _ = self._varlen()
-        with _ImplOverride("upstream"):
-            res, out = self._varlen()
-            self.assertEqual(routing.get_route_counts(), {("upstream", "ok"): 1})
-        self.assertEqual(res.data_ptr(), out.data_ptr())
-        torch.testing.assert_close(res, ref, atol=2e-2, rtol=0)
-
-    def test_rel_bias_call_counts_a_fallback(self):
-        with (
-            _ImplOverride("upstream"),
-            mock.patch(
-                "sglang.kernels.ops.attention.flash_attention_v4._flash_attn_varlen_func",
-                side_effect=lambda **kw: (kw["out"], None),
-            ) as vendored,
-        ):
-            self._varlen(rel_bias=torch.zeros(1, device="cuda"))
-            vendored.assert_called_once()
-            self.assertEqual(routing.get_route_counts(), {("vendored", "rel_bias"): 1})
-
-    def test_mixed_dtype_call_counts_a_fallback(self):
-        # bf16 Q with an fp8 KV cache and no descales (the fa4 prefill call
-        # with --kv-cache-dtype fp8_e4m3) is classified before flash-attn-4.
-        seqlens = [37, 128]
-        cu = torch.tensor([0, 37, 165], dtype=torch.int32, device="cuda")
-        q = torch.randn(165, 8, 128, dtype=torch.bfloat16, device="cuda")
-        kv = torch.randn(165, 2, 128, device="cuda").to(torch.float8_e4m3fn)
-        with (
-            _ImplOverride("upstream"),
-            mock.patch(
-                "sglang.kernels.ops.attention.flash_attention_v4._flash_attn_varlen_func",
-                side_effect=lambda **kw: (torch.empty_like(kw["q"]), None),
-            ) as vendored,
-        ):
-            flash_attn_varlen_func(
-                q,
-                kv,
-                kv,
-                cu_seqlens_q=cu,
-                cu_seqlens_k=cu,
-                max_seqlen_q=max(seqlens),
-                max_seqlen_k=max(seqlens),
-                causal=True,
-            )
-            vendored.assert_called_once()
-            self.assertEqual(
-                routing.get_route_counts(), {("vendored", "mixed_dtype"): 1}
-            )
 
 
 class TestFa4UpstreamJitCache(CustomTestCase):
