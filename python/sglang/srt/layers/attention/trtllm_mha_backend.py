@@ -217,7 +217,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     """TRTLLM MHA attention kernel from flashinfer."""
 
     # Prefill honours metadata.image_token_ranges (see _image_window_bounds).
-    supports_image_token_ranges = True
+    # Set per instance: the fmha_v2 prefill (SM90/SM120) is causal only.
+    supports_image_token_ranges = False
 
     # Build the page table on-device from seq_lens (incl. the SWA-translated table
     # via the full->SWA lookup; see _fill_page_table_device), so we never need the
@@ -429,6 +430,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         #   KV fp8: q_type = fp8, out_type=model_runner.dtype
         # fmha_v2 prefill kernel supports SM90 and SM120
         self.use_fmha_v2 = get_platform().is_sm90 or get_platform().is_sm120
+        self.supports_image_token_ranges = not self.use_fmha_v2
         # trtllm-gen serves page_size >= 128 only through its dynamic
         # tokens-per-page kernels, which exist solely for GQA with equal QK/V
         # head dims (power-of-2 pages). Mirror that precondition here so an
