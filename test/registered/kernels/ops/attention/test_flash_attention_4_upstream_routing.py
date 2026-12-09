@@ -1,3 +1,5 @@
+import os
+import sys
 import unittest
 from unittest import mock
 
@@ -299,6 +301,80 @@ class TestFa4RoutingRuns(CustomTestCase):
             self.assertEqual(
                 routing.get_route_counts(), {("vendored", "mixed_dtype"): 1}
             )
+
+
+class TestFa4UpstreamJitCache(CustomTestCase):
+    def _enable(self, env, imported=False):
+        modules = {"flash_attn.cute": mock.Mock()} if imported else {}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.dict(sys.modules, modules),
+        ):
+            if not imported:
+                sys.modules.pop("flash_attn.cute", None)
+            routing._enable_upstream_jit_cache()
+            return {
+                k: os.environ.get(k)
+                for k in (
+                    routing.UPSTREAM_JIT_CACHE_ENV,
+                    routing.UPSTREAM_JIT_CACHE_DIR_ENV,
+                )
+            }
+
+    def test_enabled_by_default_under_sglang_cache_dir(self):
+        env = self._enable({"SGLANG_CACHE_DIR": "/sglang-cache"})
+        self.assertEqual(env[routing.UPSTREAM_JIT_CACHE_ENV], "1")
+        self.assertEqual(
+            env[routing.UPSTREAM_JIT_CACHE_DIR_ENV],
+            os.path.join("/sglang-cache", "flash_attn_cute"),
+        )
+
+    def test_user_choices_are_kept(self):
+        env = self._enable({routing.UPSTREAM_JIT_CACHE_DIR_ENV: "/mine"})
+        self.assertEqual(env[routing.UPSTREAM_JIT_CACHE_ENV], "1")
+        self.assertEqual(env[routing.UPSTREAM_JIT_CACHE_DIR_ENV], "/mine")
+        env = self._enable({routing.UPSTREAM_JIT_CACHE_ENV: "0"})
+        self.assertEqual(env[routing.UPSTREAM_JIT_CACHE_ENV], "0")
+        self.assertIsNone(env[routing.UPSTREAM_JIT_CACHE_DIR_ENV])
+
+    def test_too_late_after_import(self):
+        env = self._enable({}, imported=True)
+        self.assertIsNone(env[routing.UPSTREAM_JIT_CACHE_ENV])
+
+
+class TestFa4UpstreamPrefillWarmup(CustomTestCase):
+    def _names(self, impl, warmups=None, attention="fa4", prefill=None):
+        from sglang.srt.entrypoints import warmup
+
+        kernel = mock.Mock(
+            attention_backend=attention, prefill_attention_backend=prefill
+        )
+        exec_ = mock.Mock(kernel=kernel)
+        with (
+            envs.SGLANG_FA4_IMPL.override(impl),
+            mock.patch.object(warmup, "get_exec", return_value=exec_),
+        ):
+            return warmup.server_warmup_names(warmups)
+
+    def test_added_for_upstream_fa4(self):
+        self.assertEqual(self._names("upstream"), ["fa4_upstream_prefill"])
+        self.assertEqual(
+            self._names("upstream", attention="flashinfer", prefill="fa4"),
+            ["fa4_upstream_prefill"],
+        )
+        self.assertEqual(
+            self._names("upstream", warmups="voice_chat"),
+            ["voice_chat", "fa4_upstream_prefill"],
+        )
+        self.assertEqual(
+            self._names("upstream", warmups="fa4_upstream_prefill"),
+            ["fa4_upstream_prefill"],
+        )
+
+    def test_not_added_otherwise(self):
+        self.assertEqual(self._names("vendored"), [])
+        self.assertEqual(self._names("upstream", attention="trtllm_mha"), [])
+        self.assertEqual(self._names("vendored", warmups="a,b"), ["a", "b"])
 
 
 if __name__ == "__main__":

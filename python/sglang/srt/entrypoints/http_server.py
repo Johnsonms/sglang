@@ -154,7 +154,7 @@ from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
     skip_main_reimport_in_spawned_workers,
 )
-from sglang.srt.entrypoints.warmup import execute_warmups
+from sglang.srt.entrypoints.warmup import execute_warmups, server_warmup_names
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
@@ -462,11 +462,12 @@ async def lifespan(fast_api_app: FastAPI):
             f"OpenAIServingResponses init traceback:\n{traceback.format_exc()}"
         )
 
-    # Execute custom warmups
-    if get_serving().warmups is not None:
+    # Execute custom warmups, and the ones the configuration implies
+    warmup_names = server_warmup_names(get_serving().warmups)
+    if warmup_names:
         await execute_warmups(
             get_disagg().disaggregation_mode,
-            get_serving().warmups.split(","),
+            warmup_names,
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")
