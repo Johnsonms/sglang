@@ -157,6 +157,7 @@ def upstream_unsupported_reason(
     descale_given: bool,
     sf_given: bool,
     rel_bias_given: bool,
+    v: Optional[torch.Tensor] = None,
     num_splits: int = 1,
     sm90_num_splits: Optional[Callable[[], int]] = None,
 ) -> Optional[str]:
@@ -175,12 +176,14 @@ def upstream_unsupported_reason(
     if sf_given:
         # Upstream BlockScales are dense-only (flash_attn_func), not varlen / paged.
         return "mxfp8_block_scales"
-    if descale_given:
-        if q.dtype != k.dtype:
-            # Vendored-only: bf16/fp16 Q with an fp8 KV cache cast in-kernel.
-            return "fp8_kv_mixed_q"
-        if arch // 10 != 10:
-            return "fp8_non_sm100"
+    if any(t is not None and t.dtype != q.dtype for t in (k, v)):
+        # flash-attn-4 requires one dtype for q, k and v. With descales this is
+        # the vendored-only bf16/fp16 Q over an fp8 KV cache, cast in-kernel;
+        # without them the call is malformed for both implementations, and the
+        # vendored side raises the error.
+        return "fp8_kv_mixed_q" if descale_given else "mixed_dtype"
+    if descale_given and arch // 10 != 10:
+        return "fp8_non_sm100"
     if qv is not None and arch // 10 not in (10, 11):
         return "qv_non_sm100"
     if arch // 10 == 9 and q.shape[-1] > 256:

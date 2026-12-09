@@ -75,16 +75,20 @@ class TestFa4RoutingDecision(CustomTestCase):
     @unittest.skipUnless(_has_upstream_package(), "flash-attn-4 not installed")
     def test_fallback_reasons(self):
         fp8 = torch.empty(4, 2, 128, dtype=torch.float8_e4m3fn, device="cuda")
-        cases = {
-            "rel_bias": _features(self.q, rel_bias_given=True),
-            "mxfp8_block_scales": _features(self.q, sf_given=True),
-            "fp8_kv_mixed_q": _features(self.q, k=fp8, descale_given=True),
-        }
+        cases = [
+            ("rel_bias", _features(self.q, rel_bias_given=True)),
+            ("mxfp8_block_scales", _features(self.q, sf_given=True)),
+            ("fp8_kv_mixed_q", _features(self.q, k=fp8, descale_given=True)),
+            # bf16 Q over an fp8 KV cache without descales: the dtypes alone
+            # decide, so the call never reaches flash-attn-4's dtype assert.
+            ("mixed_dtype", _features(self.q, k=fp8)),
+            ("mixed_dtype", _features(self.q, k=self.q, v=fp8)),
+        ]
         with (
             _ImplOverride("upstream"),
             mock.patch.object(routing, "_device_arch", return_value=100),
         ):
-            for reason, features in cases.items():
+            for reason, features in cases:
                 with self.subTest(reason=reason):
                     self.assertEqual(
                         routing.select_impl(**features), ("vendored", reason)
@@ -266,6 +270,35 @@ class TestFa4RoutingRuns(CustomTestCase):
             self._varlen(rel_bias=torch.zeros(1, device="cuda"))
             vendored.assert_called_once()
             self.assertEqual(routing.get_route_counts(), {("vendored", "rel_bias"): 1})
+
+    def test_mixed_dtype_call_counts_a_fallback(self):
+        # bf16 Q with an fp8 KV cache and no descales (the fa4 prefill call
+        # with --kv-cache-dtype fp8_e4m3) is classified before flash-attn-4.
+        seqlens = [37, 128]
+        cu = torch.tensor([0, 37, 165], dtype=torch.int32, device="cuda")
+        q = torch.randn(165, 8, 128, dtype=torch.bfloat16, device="cuda")
+        kv = torch.randn(165, 2, 128, device="cuda").to(torch.float8_e4m3fn)
+        with (
+            _ImplOverride("upstream"),
+            mock.patch(
+                "sglang.kernels.ops.attention.flash_attention_v4._flash_attn_varlen_func",
+                side_effect=lambda **kw: (torch.empty_like(kw["q"]), None),
+            ) as vendored,
+        ):
+            flash_attn_varlen_func(
+                q,
+                kv,
+                kv,
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=max(seqlens),
+                max_seqlen_k=max(seqlens),
+                causal=True,
+            )
+            vendored.assert_called_once()
+            self.assertEqual(
+                routing.get_route_counts(), {("vendored", "mixed_dtype"): 1}
+            )
 
 
 if __name__ == "__main__":
