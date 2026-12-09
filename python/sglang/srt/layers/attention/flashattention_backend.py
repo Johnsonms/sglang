@@ -1968,12 +1968,14 @@ class FlashAttentionBackend(AttentionBackend):
                     device=q.device,
                 )
         # FA4 writes BF16 for an FP8 Q/K/V and refuses another 16-bit out buffer,
-        # so an FP16 model's output is converted after the call.
+        # so an FP16 model's output is converted after the call. A layer that
+        # asks for an explicit out_dtype keeps it.
         fp8_q_out_dtype = (
             model_q_dtype
             if ver == 4
             and q.dtype != model_q_dtype
             and model_q_dtype != torch.bfloat16
+            and getattr(layer, "out_dtype", None) is None
             and not rel_bias_compact_decode
             else None
         )

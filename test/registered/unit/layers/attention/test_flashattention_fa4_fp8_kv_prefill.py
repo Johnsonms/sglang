@@ -135,6 +135,26 @@ class TestFA4FP8KVPrefillOutputDtype(CustomTestCase):
                 finally:
                     batch._attn_output = None
 
+    def test_explicit_out_dtype_is_kept(self):
+        torch.manual_seed(0)
+        tokens, heads, kv_heads, head_dim = 96, 8, 2, 128
+        with get_context().override_server_args():
+            backend, batch = _make_backend(tokens, heads, kv_heads, head_dim)
+            layer = RadixAttention(
+                heads,
+                head_dim,
+                head_dim**-0.5,
+                num_kv_heads=kv_heads,
+                layer_id=0,
+                out_dtype=torch.bfloat16,
+            )
+            q = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.float16)
+            k = torch.randn(tokens, kv_heads, head_dim, device="cuda", dtype=q.dtype)
+            v = torch.randn_like(k)
+            backend.init_forward_metadata(batch)
+            out = backend.forward_extend(q, k, v, layer, batch)
+            self.assertEqual(out.dtype, torch.bfloat16)
+
 
 if __name__ == "__main__":
     unittest.main()
