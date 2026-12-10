@@ -2637,59 +2637,66 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
                     self.assertRaisesRegex(
                         ValueError,
                         rf"\(head_dim, v_head_dim\) \(512, 512\):.*"
-                        rf"Set {flag} to {use_instead}\.$",
+                        rf"Set {flag} to a backend other than fa4 "
+                        rf"\(for example {use_instead};",
                     ),
                 ):
                     self._handle(args, platform)
 
-    def test_advice_names_the_fa4_flags_and_respects_speculative_topk(self):
-        """The advice names only the flag(s) that put fa4 on a phase, since a split
-        flag wins over --attention-backend, and avoids trtllm_mha for top-k > 1."""
+    def test_advice_names_every_flag_that_keeps_fa4(self):
+        """The advice names the flags that put fa4 on a phase, plus a stored base fa4
+        (later checks read it), and asks generically for a non-fa4 backend."""
         cases = (
-            # --prefill-attention-backend fa4 --decode-attention-backend triton:
-            # changing --attention-backend would not move prefill off fa4.
+            # A split flag wins over --attention-backend for its phase.
             (
                 dict(attention_backend=None, prefill="fa4", decode="triton"),
-                {},
-                "Set --prefill-attention-backend to trtllm_mha.",
+                "--prefill-attention-backend",
             ),
-            (
-                dict(attention_backend="fa4", decode="triton"),
-                {},
-                "Set --attention-backend to trtllm_mha.",
-            ),
+            (dict(attention_backend="fa4", decode="triton"), "--attention-backend"),
             (
                 dict(attention_backend="triton", prefill="fa4", decode="fa4"),
-                {},
-                "Set --prefill-attention-backend and --decode-attention-backend "
-                "to trtllm_mha.",
+                "--prefill-attention-backend and --decode-attention-backend",
             ),
+            # Both split flags fa4 fill the base; changing them changes it too.
             (
-                dict(attention_backend="fa4"),
-                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
-                "Set --attention-backend to triton.",
+                dict(attention_backend=None, prefill="fa4", decode="fa4"),
+                "--prefill-attention-backend and --decode-attention-backend",
             ),
+            # The base stays stored as fa4 even though prefill is set explicitly.
             (
-                dict(attention_backend="fa4"),
-                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
-                "Set --attention-backend to trtllm_mha.",
-            ),
-            (
-                dict(attention_backend="fa4"),
-                dict(speculative_algorithm="EAGLE"),
-                "Set --attention-backend to trtllm_mha "
-                "(triton if speculative top-k > 1).",
+                dict(attention_backend="fa4", prefill="fa4", decode="flashinfer"),
+                "--prefill-attention-backend and --attention-backend",
             ),
         )
-        for backends, spec, advice in cases:
+        for backends, flags in cases:
             args = self._make_args(**backends, **self.GEMMA4_DIMS)
-            for field, value in spec.items():
-                setattr(args, field, value)
             with (
-                self.subTest(**backends, **spec),
-                self.assertRaisesRegex(ValueError, re.escape(advice) + "$"),
+                self.subTest(**backends),
+                self.assertRaisesRegex(
+                    ValueError,
+                    re.escape(
+                        f"Set {flags} to a backend other than fa4 (for example "
+                        "trtllm_mha; with speculative decoding, pick one its rules "
+                        "allow)."
+                    )
+                    + "$",
+                ),
             ):
                 self._handle(args, self.SM100)
+
+    def test_advice_says_when_fa4_is_the_default(self):
+        args = self._make_args(None, **self.GEMMA4_DIMS)
+        with (
+            patch(
+                "sglang.srt.arg_groups.overrides.get_default_attn_backend",
+                return_value="fa4",
+            ),
+            self.assertRaisesRegex(
+                ValueError,
+                re.escape("Set --attention-backend (fa4 is the default here) to a"),
+            ),
+        ):
+            self._handle(args, self.SM100)
 
     def test_hd512_on_one_side_or_only_on_swa_layers_is_rejected(self):
         """The advice follows the SM100 default rule: trtllm_mha only when it has
@@ -2711,7 +2718,8 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
                 self.subTest(**dims),
                 self.assertRaisesRegex(
                     ValueError,
-                    rf"v_head_dim\) {pair}:.*Set --attention-backend to {use_instead}\.$",
+                    rf"v_head_dim\) {pair}:.*Set --attention-backend to a backend "
+                    rf"other than fa4 \(for example {use_instead};",
                 ),
             ):
                 self._handle(args, self.SM100)
