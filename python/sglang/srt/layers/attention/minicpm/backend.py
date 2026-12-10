@@ -139,6 +139,7 @@ class MiniCPMSparseBackend(AttentionBackend):
             model_runner,
             skip_prefill=skip_prefill,
             fa_impl_ver=fa_impl_ver,
+            runs_attention=not use_flashinfer,
         )
         self.forward_metadata: Optional[MiniCPMSparseMetadata] = None
         self.device = self.flash_attn_backend.device

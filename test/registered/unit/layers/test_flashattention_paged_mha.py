@@ -311,6 +311,87 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
                 self.assertEqual(kwargs["k_descale"] is not None, quantized)
                 self.assertEqual(kwargs["v_descale"] is not None, quantized)
 
+    def test_minicpm_decode_top_k_selector_query_dtype_follows_the_adapter(self):
+        """MiniCPM decode scores Q for top-k against compressed keys. With the
+        FlashInfer adapter the selector now gets the model-dtype Q (it had the
+        FP8 Q before); with the FA4 adapter it keeps the cache-dtype Q."""
+        from sglang.srt.layers.attention.minicpm.attention_adapter import (
+            MiniCPMFlashAttentionAdapter,
+            MiniCPMFlashInferAdapter,
+        )
+
+        cases = (
+            ("FA4", MiniCPMFlashAttentionAdapter, torch.float8_e4m3fn),
+            ("FlashInfer", MiniCPMFlashInferAdapter, torch.bfloat16),
+        )
+        for label, adapter_cls, q_dtype in cases:
+            with self.subTest(label):
+                backend = _minicpm_backend(adapter_cls.__new__(adapter_cls))
+                backend.forward_metadata = SimpleNamespace(
+                    base=SimpleNamespace(
+                        page_table=torch.zeros(1, 1, dtype=torch.int32),
+                        cache_seqlens_int32=torch.ones(1, dtype=torch.int32),
+                    )
+                )
+                backend.flash_attn_backend.get_paged_mha_kv_cache = Mock(
+                    return_value=(None, None)
+                )
+                selector = Mock(side_effect=RuntimeError("top-k called"))
+                decode_batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, batch_size=1
+                )
+                with (
+                    patch.object(backend, "get_topk_for_sparse", selector),
+                    self.assertRaisesRegex(RuntimeError, "top-k called"),
+                ):
+                    backend.forward_decode(
+                        _MINICPM_Q[:1],
+                        None,
+                        None,
+                        _MINICPM_LAYER,
+                        decode_batch,
+                        save_kv_cache=False,
+                    )
+                self.assertEqual(
+                    selector.call_args.kwargs["query_states"].dtype, q_dtype
+                )
+
+    def test_minicpm_fa4_adapter_descales_take_the_sparse_call_batch(self):
+        """BUG REGRESSION. The MiniCPM sparse FA4 call runs one row per query
+        token and head group, so its k/v descales must have that batch (and the
+        cache's KV heads), not the request batch the shared helper uses."""
+        from sglang.srt.layers.attention.minicpm import attention_adapter
+
+        adapter = attention_adapter.MiniCPMFlashAttentionAdapter(
+            SimpleNamespace(num_splits=0, fa_impl_ver=4)
+        )
+        metadata = SimpleNamespace(
+            sparse_page_table=None,
+            sparse_cache_seqlens_int32=None,
+            sparse_cu_seqlens_q=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+            sparse_cu_seqlens_k=None,
+            sparse_max_seq_len_q=1,
+        )
+        layer = SimpleNamespace(scaling=1.0, logit_cap=0.0)
+        value_cache = torch.zeros(8, 1, 1, 128, dtype=torch.float8_e4m3fn)
+        request_descale = torch.tensor(0.5).expand(2, 1)
+        with patch.object(attention_adapter, "flash_attn_with_kvcache") as kernel:
+            adapter.forward(
+                torch.zeros(4, 16, 128, dtype=torch.float8_e4m3fn),
+                value_cache,
+                value_cache,
+                metadata,
+                layer,
+                is_prefill=True,
+                k_descale=request_descale,
+                v_descale=request_descale * 4,
+            )
+        kwargs = kernel.call_args.kwargs
+        self.assertEqual(kwargs["k_descale"].shape, (4, 1))
+        self.assertEqual(kwargs["v_descale"].shape, (4, 1))
+        self.assertTrue(torch.equal(kwargs["k_descale"], torch.full((4, 1), 0.5)))
+        self.assertTrue(torch.equal(kwargs["v_descale"], torch.full((4, 1), 2.0)))
+
 
 def _load_fa4_kernels(*, deterministic):
     batch_invariance = MagicMock()

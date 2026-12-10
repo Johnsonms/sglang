@@ -22,7 +22,7 @@ _CACHE_DTYPE = torch.float8_e4m3fn
 _TOKENS, _HEADS, _KV_HEADS, _HEAD_DIM = 320, 8, 2, 128
 
 
-def _make_backend(model_dtype=torch.bfloat16):
+def _make_backend(model_dtype=torch.bfloat16, **backend_kwargs):
     size = _TOKENS + 1
     pool = MHATokenToKVPool(
         size=size,
@@ -67,7 +67,7 @@ def _make_backend(model_dtype=torch.bfloat16):
             device="cuda",
         ),
     )
-    return FlashAttentionBackend(runner, fa_impl_ver=4), pool
+    return FlashAttentionBackend(runner, fa_impl_ver=4, **backend_kwargs), pool
 
 
 def _extend_batch(prefix_len, extend_len):
@@ -204,6 +204,17 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             _make_backend()
         warn.assert_called_once()
         self.assertIn("--attention-backend trtllm_mha", warn.call_args.args[0])
+
+    def test_backend_that_runs_no_attention_skips_the_fp8_checks(self):
+        """minicpm_flashinfer keeps this backend for metadata and cache views but
+        runs attention in FlashInfer, so neither the FP8 accuracy warning nor the
+        FP16 rejection applies."""
+        with (
+            get_context().override_server_args(),
+            patch.object(fa_backend_module, "print_warning_once") as warn,
+        ):
+            _make_backend(model_dtype=torch.float16, runs_attention=False)
+        warn.assert_not_called()
 
 
 if __name__ == "__main__":

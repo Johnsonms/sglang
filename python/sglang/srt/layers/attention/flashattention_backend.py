@@ -222,7 +222,11 @@ class FlashAttentionBackend(AttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        *,
+        runs_attention: bool = True,
     ):
+        """runs_attention=False: a wrapper (minicpm_flashinfer) uses this backend
+        for metadata and KV-cache views only and runs attention elsewhere."""
         super().__init__()
 
         assert not (
@@ -439,7 +443,8 @@ class FlashAttentionBackend(AttentionBackend):
                 "chunked prefill or the radix cache, or use the fa4 backend."
             )
         fa4_reads_fp8_cache = (
-            self.fa_impl_ver == 4
+            runs_attention
+            and self.fa_impl_ver == 4
             and device_capability[0] == 10
             and self.kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
             and not self.kv_cache_is_mxfp8
