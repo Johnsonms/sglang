@@ -53,8 +53,14 @@ class MiniCPMFlashAttentionAdapter:
         if sinks is not None:
             kwargs["sinks"] = sinks
         if k_descale is not None:
-            kwargs["k_descale"] = k_descale
-            kwargs["v_descale"] = v_descale
+            # The sparse call runs one row per query token and head group, so the
+            # per-layer descales take that batch, not the request batch.
+            shape = (
+                metadata.sparse_cu_seqlens_q.shape[0] - 1,
+                value_cache.shape[-2],
+            )
+            kwargs["k_descale"] = k_descale.reshape(-1)[:1].expand(shape)
+            kwargs["v_descale"] = v_descale.reshape(-1)[:1].expand(shape)
 
         return flash_attn_with_kvcache(
             q=q,
