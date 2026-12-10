@@ -21,9 +21,9 @@ This directory is a modified copy of `flash_attn/cute/` from
   (4 lines from its minimum).
 
 TODO: replace this copy with the `flash-attn-4` package, keeping the SGLang-only
-kernels outside the FA tree (suggested by this note; no issue tracks it yet).
-Until then, keep shared files as close to upstream as possible and record new
-local changes here. sgl-project/sglang#54052 reports upstream fixes that the
+kernels outside the FA tree (suggested by this note; no tracking issue found as
+of 2026-12-10). Until then, keep shared files as close to upstream as possible
+and record new local changes here. sgl-project/sglang#54052 reports upstream fixes that the
 vendored flash_attn copies are missing.
 
 The lists below cover `.py` files. Non-Python files are listed at the end.
