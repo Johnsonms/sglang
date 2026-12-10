@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import pickle
+import re
 import shutil
 import signal
 import socket
@@ -2619,10 +2620,16 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
             ("SM100", self.SM100, "trtllm_mha"),
             ("SM110", self.SM110, "triton"),
         ):
-            for backends in (
-                dict(attention_backend="fa4"),
-                dict(attention_backend=None, prefill="fa4", decode=use_instead),
-                dict(attention_backend=None, prefill=use_instead, decode="fa4"),
+            for backends, flag in (
+                (dict(attention_backend="fa4"), "--attention-backend"),
+                (
+                    dict(attention_backend=None, prefill="fa4", decode=use_instead),
+                    "--prefill-attention-backend",
+                ),
+                (
+                    dict(attention_backend=None, prefill=use_instead, decode="fa4"),
+                    "--decode-attention-backend",
+                ),
             ):
                 args = self._make_args(**backends, **self.GEMMA4_DIMS)
                 with (
@@ -2630,10 +2637,59 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
                     self.assertRaisesRegex(
                         ValueError,
                         rf"\(head_dim, v_head_dim\) \(512, 512\):.*"
-                        rf"--attention-backend {use_instead}\.$",
+                        rf"Set {flag} to {use_instead}\.$",
                     ),
                 ):
                     self._handle(args, platform)
+
+    def test_advice_names_the_fa4_flags_and_respects_speculative_topk(self):
+        """The advice names only the flag(s) that put fa4 on a phase, since a split
+        flag wins over --attention-backend, and avoids trtllm_mha for top-k > 1."""
+        cases = (
+            # --prefill-attention-backend fa4 --decode-attention-backend triton:
+            # changing --attention-backend would not move prefill off fa4.
+            (
+                dict(attention_backend=None, prefill="fa4", decode="triton"),
+                {},
+                "Set --prefill-attention-backend to trtllm_mha.",
+            ),
+            (
+                dict(attention_backend="fa4", decode="triton"),
+                {},
+                "Set --attention-backend to trtllm_mha.",
+            ),
+            (
+                dict(attention_backend="triton", prefill="fa4", decode="fa4"),
+                {},
+                "Set --prefill-attention-backend and --decode-attention-backend "
+                "to trtllm_mha.",
+            ),
+            (
+                dict(attention_backend="fa4"),
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
+                "Set --attention-backend to triton.",
+            ),
+            (
+                dict(attention_backend="fa4"),
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                "Set --attention-backend to trtllm_mha.",
+            ),
+            (
+                dict(attention_backend="fa4"),
+                dict(speculative_algorithm="EAGLE"),
+                "Set --attention-backend to trtllm_mha "
+                "(triton if speculative top-k > 1).",
+            ),
+        )
+        for backends, spec, advice in cases:
+            args = self._make_args(**backends, **self.GEMMA4_DIMS)
+            for field, value in spec.items():
+                setattr(args, field, value)
+            with (
+                self.subTest(**backends, **spec),
+                self.assertRaisesRegex(ValueError, re.escape(advice) + "$"),
+            ):
+                self._handle(args, self.SM100)
 
     def test_hd512_on_one_side_or_only_on_swa_layers_is_rejected(self):
         """The advice follows the SM100 default rule: trtllm_mha only when it has
@@ -2655,7 +2711,7 @@ class TestFa4Sm100Hd512Reject(CustomTestCase):
                 self.subTest(**dims),
                 self.assertRaisesRegex(
                     ValueError,
-                    rf"v_head_dim\) {pair}:.*--attention-backend {use_instead}\.$",
+                    rf"v_head_dim\) {pair}:.*Set --attention-backend to {use_instead}\.$",
                 ),
             ):
                 self._handle(args, self.SM100)

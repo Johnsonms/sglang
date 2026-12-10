@@ -124,22 +124,44 @@ def _fa4_runs_standard_paged_path(
     )
 
 
-def _check_fa4_sm100_head_dims(model_config: Any) -> None:
+def _fa4_phase_flags(view: Any) -> list:
+    """The CLI flags through which fa4 reached a phase (a split flag wins over
+    --attention-backend for its phase)."""
+    flags = []
+    for split_flag, split_value in (
+        ("--prefill-attention-backend", view.prefill_attention_backend),
+        ("--decode-attention-backend", view.decode_attention_backend),
+    ):
+        flag = split_flag if split_value else "--attention-backend"
+        if (split_value or view.attention_backend) == "fa4" and flag not in flags:
+            flags.append(flag)
+    return flags
+
+
+def _check_fa4_sm100_head_dims(server_args: Any, model_config: Any) -> None:
     hd512_pairs = fa4_sm100_hd512_pairs(model_config)
     if not hd512_pairs:
         return
-    # Same rule as _sm100_mha_backend; trtllm-gen ships SM100/SM103 kernels only.
-    use_instead = (
-        "trtllm_mha"
-        if get_platform().is_sm100 and trtllm_gen_mha_serves_head_dims(model_config)
-        else "triton"
-    )
+    view = resolved_view(server_args)
+    # Same rule as _sm100_mha_backend; trtllm-gen ships SM100/SM103 kernels only,
+    # and trtllm_mha is rejected later for speculative top-k > 1.
+    topk = view.speculative_eagle_topk
+    if (
+        get_platform().is_sm100
+        and trtllm_gen_mha_serves_head_dims(model_config)
+        and not (topk is not None and int(topk) > 1)
+    ):
+        use_instead = "trtllm_mha"
+        if view.speculative_algorithm is not None and topk is None:
+            use_instead += " (triton if speculative top-k > 1)"
+    else:
+        use_instead = "triton"
     raise ValueError(
         "The standard FA4 paged path (attention backend fa4) has no SM100/SM103/SM110 "
         "kernel for non-MLA (head_dim, v_head_dim) "
         f"{', '.join(map(str, hd512_pairs))}: head_dim_v 512 does not fit S and O "
         "in tensor memory, and other pairs with a 512 side fail its head-dim check. "
-        f"Use --attention-backend {use_instead}."
+        f"Set {' and '.join(_fa4_phase_flags(view))} to {use_instead}."
     )
 
 
@@ -281,7 +303,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         and not use_mla_backend(server_args)
         and _fa4_runs_standard_paged_path(model_config, cfg.dllm_algorithm)
     ):
-        _check_fa4_sm100_head_dims(model_config)
+        _check_fa4_sm100_head_dims(server_args, model_config)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
