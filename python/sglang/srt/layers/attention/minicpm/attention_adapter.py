@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 
 class MiniCPMFlashAttentionAdapter:
+    # FA takes Q in the KV cache dtype (and the k/v descales) over an FP8 cache.
+    takes_cache_dtype_query = True
+
     def __init__(self, flash_attn_backend: FlashAttentionBackend):
         self.flash_attn_backend = flash_attn_backend
 
@@ -77,6 +80,9 @@ class MiniCPMFlashAttentionAdapter:
 
 
 class MiniCPMFlashInferAdapter:
+    # FlashInfer plans with the model-dtype Q and applies k_scale/v_scale itself.
+    takes_cache_dtype_query = False
+
     def __init__(
         self,
         model_runner: ModelRunner,
