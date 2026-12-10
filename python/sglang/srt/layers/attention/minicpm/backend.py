@@ -305,6 +305,29 @@ class MiniCPMSparseBackend(AttentionBackend):
             else MiniCPMFlashAttentionAdapter(self.flash_attn_backend)
         )
 
+    def _prepare_attention_query(
+        self,
+        q: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+        layer: RadixAttention,
+        *,
+        logical_batch_size: int,
+        is_prefill: bool,
+    ):
+        if not self.attention_adapter.takes_cache_dtype_query:
+            return q, q_rope, k_rope, None, None
+        return self.flash_attn_backend.prepare_paged_mha_query(
+            q,
+            q_rope,
+            k_rope,
+            layer,
+            logical_batch_size=logical_batch_size,
+            kv_head_num=layer.tp_k_head_num,
+            is_prefill=is_prefill,
+            ver=self.flash_attn_backend.fa_impl_ver,
+        )
+
     def _get_fused_topk_kernel(self, batch_size: int, *, is_prefill: bool):
         if not self.minicpm_fuse_topk:
             return None
@@ -653,17 +676,13 @@ class MiniCPMSparseBackend(AttentionBackend):
         # The top-k selector scores against compressed keys in the model dtype;
         # only the attention call takes the Q that matches the KV cache.
         selector_q = q
-        q, q_rope, k_rope, k_descale, v_descale = (
-            self.flash_attn_backend.prepare_paged_mha_query(
-                q,
-                q_rope,
-                k_rope,
-                layer,
-                logical_batch_size=forward_batch.batch_size,
-                kv_head_num=layer.tp_k_head_num,
-                is_prefill=True,
-                ver=self.flash_attn_backend.fa_impl_ver,
-            )
+        q, q_rope, k_rope, k_descale, v_descale = self._prepare_attention_query(
+            q,
+            q_rope,
+            k_rope,
+            layer,
+            logical_batch_size=forward_batch.batch_size,
+            is_prefill=True,
         )
         page_table = metadata.base.page_table
 
@@ -789,17 +808,13 @@ class MiniCPMSparseBackend(AttentionBackend):
                 )
 
         metadata = self.forward_metadata
-        q, q_rope, k_rope, k_descale, v_descale = (
-            self.flash_attn_backend.prepare_paged_mha_query(
-                q,
-                q_rope,
-                k_rope,
-                layer,
-                logical_batch_size=bs,
-                kv_head_num=layer.tp_k_head_num,
-                is_prefill=False,
-                ver=self.flash_attn_backend.fa_impl_ver,
-            )
+        q, q_rope, k_rope, k_descale, v_descale = self._prepare_attention_query(
+            q,
+            q_rope,
+            k_rope,
+            layer,
+            logical_batch_size=bs,
+            is_prefill=False,
         )
         key_cache, value_cache = self.flash_attn_backend.get_paged_mha_kv_cache(
             layer,

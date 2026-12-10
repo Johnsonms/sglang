@@ -778,9 +778,10 @@ def _flash_attn_fwd(
             q_descale is None and k_descale is None and v_descale is None
         ), "q_descale/k_descale/v_descale are only supported for FP8 inputs"
 
-    if fp8_kv_dequant:
+    if is_fp8 or fp8_kv_dequant:
         # The kernel's DescaleTensors arg is rebuilt positionally, so pass all
-        # three or none; a missing one is the identity.
+        # three or none; a missing one is the identity. On SM100 FP8, k/v
+        # descales alone would otherwise land in the Q/K slots, leaving V unscaled.
         q_descale, k_descale, v_descale = _complete_descales(
             (q_descale, k_descale, v_descale), shape=(batch_size, num_head_kv), device=device
         )

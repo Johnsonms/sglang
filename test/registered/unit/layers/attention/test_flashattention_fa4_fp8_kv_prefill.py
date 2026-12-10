@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention import flashattention_backend as fa_backend_module
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -109,55 +111,68 @@ class TestFA4FP8KVPrefill(CustomTestCase):
     """BUG REGRESSION. FA4 prefill over an fp8_e4m3 KV cache on SM100 must run
     (it rejected the BF16 Q) and honor the per-layer k/v scales."""
 
-    def test_extend_over_an_fp8_cache_matches_the_dequantized_reference(self):
+    def _extend_error(self, kv_scales, logit_scale=1.0):
+        """Relative L2 error of a two-chunk extend over the FP8 cache against the
+        fp32 reference; logit_scale shrinks the softmax scale."""
         prefix_len, extend_len = 200, _TOKENS - 200
+        with get_context().override_server_args():
+            torch.manual_seed(0)
+            backend, pool = _make_backend()
+            layer = RadixAttention(
+                _HEADS,
+                _HEAD_DIM,
+                logit_scale * _HEAD_DIM**-0.5,
+                num_kv_heads=_KV_HEADS,
+                layer_id=0,
+            )
+            if kv_scales is not None:
+                layer.k_scale = torch.tensor(kv_scales[0], device="cuda")
+                layer.v_scale = torch.tensor(kv_scales[1], device="cuda")
+                layer.k_scale_float, layer.v_scale_float = kv_scales
+            q = torch.randn(
+                _TOKENS, _HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16
+            )
+            k = torch.randn(
+                _TOKENS, _KV_HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16
+            )
+            v = torch.randn_like(k)
+
+            # A first chunk fills the prefix; the second reads it from the cache.
+            for start, length in ((0, prefix_len), (prefix_len, extend_len)):
+                batch = _extend_batch(start, length)
+                backend.init_forward_metadata(batch)
+                rows = slice(start, start + length)
+                out = backend.forward_extend(q[rows], k[rows], v[rows], layer, batch)
+            self.assertEqual(out.dtype, torch.bfloat16)
+
+            k_scale, v_scale = kv_scales or (1.0, 1.0)
+            k_cache = pool.get_key_buffer(0)[1 : _TOKENS + 1].float() * k_scale
+            v_cache = pool.get_value_buffer(0)[1 : _TOKENS + 1].float() * v_scale
+            ref = _reference(
+                q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling
+            )
+            return ((out.view_as(ref).float() - ref).norm() / ref.norm()).item()
+
+    def test_extend_over_an_fp8_cache_matches_the_dequantized_reference(self):
+        """Small logits keep P below e4m3's range, so this pins the FP8 Q path and
+        the k/v descales independently of the kernel's P saturation."""
         for kv_scales in (None, (0.5, 2.0)):
-            with (
-                self.subTest(kv_scales=kv_scales),
-                get_context().override_server_args(),
-            ):
-                torch.manual_seed(0)
-                backend, pool = _make_backend()
-                layer = RadixAttention(
-                    _HEADS,
-                    _HEAD_DIM,
-                    _HEAD_DIM**-0.5,
-                    num_kv_heads=_KV_HEADS,
-                    layer_id=0,
-                )
-                if kv_scales is not None:
-                    layer.k_scale = torch.tensor(kv_scales[0], device="cuda")
-                    layer.v_scale = torch.tensor(kv_scales[1], device="cuda")
-                    layer.k_scale_float, layer.v_scale_float = kv_scales
-                q = torch.randn(
-                    _TOKENS, _HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16
-                )
-                k = torch.randn(
-                    _TOKENS, _KV_HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16
-                )
-                v = torch.randn_like(k)
+            with self.subTest(kv_scales=kv_scales):
+                err = self._extend_error(kv_scales, logit_scale=0.1)
+                # Measured: 0.023 either way; 0.50 at k/v scales 0.5 / 2.0 with
+                # misplaced descales (no q_descale filled in).
+                self.assertLess(err, 0.05)
 
-                # A first chunk fills the prefix; the second reads it from the cache.
-                for start, length in ((0, prefix_len), (prefix_len, extend_len)):
-                    batch = _extend_batch(start, length)
-                    backend.init_forward_metadata(batch)
-                    rows = slice(start, start + length)
-                    out = backend.forward_extend(
-                        q[rows], k[rows], v[rows], layer, batch
-                    )
-                self.assertEqual(out.dtype, torch.bfloat16)
-
-                k_scale, v_scale = kv_scales or (1.0, 1.0)
-                k_cache = pool.get_key_buffer(0)[1 : _TOKENS + 1].float() * k_scale
-                v_cache = pool.get_value_buffer(0)[1 : _TOKENS + 1].float() * v_scale
-                ref = _reference(
-                    q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling
-                )
-                err = (out.view_as(ref).float() - ref).norm() / ref.norm()
+    def test_extend_with_unit_logits_saturation_regression(self):
+        """Interim saturation regression at unit logits. The vendored FA4 kernel
+        saturates P before its FP8 P@V convert, so the bound is loose."""
+        for kv_scales in (None, (0.5, 2.0)):
+            with self.subTest(kv_scales=kv_scales):
+                err = self._extend_error(kv_scales)
                 # Measured: 0.21 on the vendored kernel (P saturates before its FP8
                 # convert), 0.02 with Dao-AILab/flash-attention's fix for that, and 0.70
                 # with misplaced descales. Tighten to 0.05 once the FA4 kernel has the fix.
-                self.assertLess(err.item(), 0.35)
+                self.assertLess(err, 0.35)
 
     def test_fp16_model_is_rejected_at_startup(self):
         """BUG REGRESSION. FA4 returns BF16 for FP8 Q/K/V, which an FP16 model's
@@ -166,6 +181,29 @@ class TestFA4FP8KVPrefill(CustomTestCase):
         with get_context().override_server_args():
             with self.assertRaisesRegex(ValueError, "--dtype bfloat16"):
                 _make_backend(model_dtype=torch.float16)
+
+    def test_fp16_embedding_model_without_a_kv_cache_is_accepted(self):
+        """The skip-KV-cache embedding prefill attends the batch's 16-bit k/v and
+        never reads the FP8 cache, so an FP16 model is fine there."""
+        with get_context().override_server_args(
+            prefill_only_disable_kv_cache=True,
+            is_embedding=True,
+            chunked_prefill_size=-1,
+            disable_radix_cache=True,
+        ):
+            backend, _ = _make_backend(model_dtype=torch.float16)
+            self.assertTrue(backend.fa_skip_kv_cache)
+
+    def test_fp8_e4m3_cache_warns_about_accuracy_at_startup(self):
+        """FA4 on an fp8_e4m3 cache serves, but its FP8 P@V can saturate P and lose
+        accuracy on some models; users get a warning that names the way out."""
+        with (
+            get_context().override_server_args(),
+            patch.object(fa_backend_module, "print_warning_once") as warn,
+        ):
+            _make_backend()
+        warn.assert_called_once()
+        self.assertIn("--attention-backend trtllm_mha", warn.call_args.args[0])
 
 
 if __name__ == "__main__":
