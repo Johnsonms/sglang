@@ -173,6 +173,47 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         self.assertIsNone(k_descale)
         self.assertIsNone(v_descale)
 
+    def test_fp8_query_and_descales_follow_the_pool_dtype_not_its_label(self):
+        """BUG REGRESSION. `--kv-cache-dtype bf16` with an FP8-KV checkpoint (its
+        layers carry k_scale/v_scale) holds a BF16 pool; FA4 prefill passed FP8
+        descales for BF16 inputs and failed in prefill graph capture. Q casting
+        and descales follow the pool's dtype, in prefill and in decode."""
+        layer = SimpleNamespace(
+            head_dim=128, k_scale=torch.tensor(0.5), v_scale=torch.tensor(2.0)
+        )
+        cases = (
+            ("bf16", torch.bfloat16, torch.bfloat16),
+            ("bfloat16", torch.bfloat16, torch.bfloat16),
+            ("auto -> bf16", torch.bfloat16, torch.bfloat16),
+            ("auto -> fp8", torch.float8_e4m3fn, torch.float8_e4m3fn),
+            ("fp8_e4m3", torch.float8_e4m3fn, torch.float8_e4m3fn),
+            ("fp8_e5m2", torch.float8_e5m2, torch.float8_e5m2),
+        )
+        for label, pool_dtype, q_dtype in cases:
+            for is_prefill in (True, False):
+                with self.subTest(label, is_prefill=is_prefill):
+                    backend = _backend()
+                    backend.kv_cache_dtype_str = label.split(" ")[0]
+                    backend.kv_cache_dtype = pool_dtype
+                    backend.fa_impl_ver = 4
+                    backend.device_capability = (10, 0)
+                    backend.fa_skip_kv_cache = False
+                    q = torch.ones(2, 128, dtype=torch.bfloat16)
+                    q_out, _, _, k_descale, v_descale = backend.prepare_paged_mha_query(
+                        q,
+                        None,
+                        None,
+                        layer,
+                        logical_batch_size=2,
+                        kv_head_num=1,
+                        is_prefill=is_prefill,
+                        ver=4,
+                    )
+                    self.assertEqual(q_out.dtype, q_dtype)
+                    quantized = q_dtype != torch.bfloat16
+                    self.assertEqual(k_descale is not None, quantized)
+                    self.assertEqual(v_descale is not None, quantized)
+
     def test_fa4_prefill_quantizes_q_for_an_fp8_cache_on_sm100(self):
         """BUG REGRESSION. `--attention-backend fa4 --kv-cache-dtype fp8_e4m3`
         must start on SM100: FA4 prefill over the FP8 cache takes Q in the cache
