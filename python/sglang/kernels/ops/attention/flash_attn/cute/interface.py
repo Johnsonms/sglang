@@ -252,41 +252,13 @@ def _check_fp8_kv_dequant_args(
             )
 
 
-# (device index, stream, num_head_kv) -> ones of shape (rows, num_head_kv), never
-# written after the fill. Keyed by stream like _shear_bias_workspace, so a hit is
-# stream-ordered after the fill that made it. Grown buffers stay alive because
-# captured CUDA graphs may still point at them.
-_unit_descales: dict = {}
-_retired_unit_descales: list = []
-
-
-def _unit_descale(shape, device):
-    # Bypassed under graph capture (a buffer filled during capture holds ones only
-    # after replay) and fake mode (a fake tensor must not be cached or mixed in).
-    if is_fake_mode() or torch.cuda.is_current_stream_capturing():
-        return torch.ones(shape, dtype=torch.float32, device=device)
-    batch, heads = shape
-    device = torch.device(device)
-    device_index = device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    key = (device_index, _get_current_stream_raw(device_index), heads)
-    buf = _unit_descales.get(key)
-    if buf is None or buf.shape[0] < batch:
-        if buf is not None:
-            _retired_unit_descales.append(buf)
-        rows = max(batch, 2 * buf.shape[0] if buf is not None else 256)
-        buf = torch.ones((rows, heads), dtype=torch.float32, device=device)
-        _unit_descales[key] = buf
-    return buf[:batch]
-
-
 def _complete_descales(descales, *, shape, device):
-    # sglang local patch (mirrors Dao-AILab/flash-attention 2a92225a): the kernel's
-    # DescaleTensors arg is rebuilt positionally, so pass all three or none.
     if all(t is None for t in descales):
         return descales
-    return tuple(_unit_descale(shape, device) if t is None else t for t in descales)
+    return tuple(
+        torch.ones(shape, dtype=torch.float32, device=device) if t is None else t
+        for t in descales
+    )
 
 
 torch2cute_dtype_map = {
@@ -807,10 +779,11 @@ def _flash_attn_fwd(
         ), "q_descale/k_descale/v_descale are only supported for FP8 inputs"
 
     if is_fp8 or fp8_kv_dequant:
-        # sglang local patch (mirrors Dao-AILab/flash-attention 2a92225a): the
-        # kernel's DescaleTensors arg is rebuilt positionally, so pass all three or
-        # none; a missing one is the identity. On SM100 FP8, k/v descales alone
-        # would otherwise land in the Q/K slots, leaving V unscaled.
+        # The kernel's DescaleTensors arg is rebuilt positionally, so pass all
+        # three or none; a missing one is the identity. The is_fp8 case is an
+        # sglang workaround (SM100 FP8: k/v descales alone landed in the Q/K
+        # slots); upstream Dao-AILab/flash-attention 2a92225a fixes the rebuild
+        # in the kernel, so drop it when the vendored tree has that fix.
         q_descale, k_descale, v_descale = _complete_descales(
             (q_descale, k_descale, v_descale), shape=(batch_size, num_head_kv), device=device
         )

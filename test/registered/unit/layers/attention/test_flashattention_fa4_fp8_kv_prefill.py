@@ -20,15 +20,22 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b
 
 _CACHE_DTYPE = torch.float8_e4m3fn
 _TOKENS, _HEADS, _KV_HEADS, _HEAD_DIM = 320, 8, 2, 128
+# Non-MLA FA4 on SM100 runs with page size 128. The request's tokens start at
+# slot `page` (page 1) and its row spans _ROW_WIDTH slots.
+_PAGE = 128
+_ROW_WIDTH = 3 * _PAGE
 
 
 def _make_backend(
-    model_dtype=torch.bfloat16, attention_chunk_size=None, **backend_kwargs
+    model_dtype=torch.bfloat16,
+    attention_chunk_size=None,
+    page=_PAGE,
+    **backend_kwargs,
 ):
-    size = _TOKENS + 1
+    size = page + _ROW_WIDTH
     pool = MHATokenToKVPool(
         size=size,
-        page_size=1,
+        page_size=page,
         dtype=_CACHE_DTYPE,
         head_num=_KV_HEADS,
         head_dim=_HEAD_DIM,
@@ -37,16 +44,16 @@ def _make_backend(
         enable_memory_saver=False,
     )
     req_pool = SimpleNamespace(
-        row_width=size,
-        req_to_token=torch.arange(1, size + 1, device="cuda", dtype=torch.int32).view(
-            1, -1
-        ),
+        row_width=_ROW_WIDTH,
+        req_to_token=torch.arange(
+            page, page + _ROW_WIDTH, device="cuda", dtype=torch.int32
+        ).view(1, -1),
     )
     runner = SimpleNamespace(
         sliding_window_size=None,
         model_config=SimpleNamespace(
             is_encoder_decoder=False,
-            context_len=size,
+            context_len=_ROW_WIDTH,
             attention_arch=AttentionArch.MHA,
             is_local_attention_model=attention_chunk_size is not None,
             head_dim=_HEAD_DIM,
@@ -59,21 +66,21 @@ def _make_backend(
         token_to_kv_pool=pool,
         kv_cache_dtype=_CACHE_DTYPE,
         kv_cache_dtype_str="fp8_e4m3",
-        page_size=1,
+        page_size=page,
         attention_chunk_size=attention_chunk_size,
         is_draft_worker=False,
         runner_ids=RunnerIds(
             req_to_token=req_pool.req_to_token,
             token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
             token_to_kv_pool=pool,
-            page_size=1,
+            page_size=page,
             device="cuda",
         ),
     )
     return FlashAttentionBackend(runner, fa_impl_ver=4, **backend_kwargs), pool
 
 
-def _extend_batch(prefix_len, extend_len):
+def _extend_batch(prefix_len, extend_len, page):
     seq_len = prefix_len + extend_len
     return ForwardBatch(
         forward_mode=ForwardMode.EXTEND,
@@ -83,7 +90,7 @@ def _extend_batch(prefix_len, extend_len):
         seq_lens=torch.tensor([seq_len], device="cuda"),
         seq_lens_cpu=torch.tensor([seq_len]),
         seq_lens_sum=seq_len,
-        out_cache_loc=torch.arange(prefix_len + 1, seq_len + 1, device="cuda"),
+        out_cache_loc=torch.arange(page + prefix_len, page + seq_len, device="cuda"),
         extend_num_tokens=extend_len,
         extend_prefix_lens_cpu=[prefix_len],
         extend_seq_lens_cpu=[extend_len],
@@ -118,13 +125,13 @@ class TestFA4FP8KVPrefill(CustomTestCase):
     """BUG REGRESSION. FA4 prefill over an fp8_e4m3 KV cache on SM100 must run
     (it rejected the BF16 Q) and honor the per-layer k/v scales."""
 
-    def _extend_error(self, kv_scales, logit_scale=1.0, chunk_size=None):
+    def _extend_error(self, kv_scales, logit_scale=1.0, chunk_size=None, page=_PAGE):
         """Relative L2 error of a two-chunk extend over the FP8 cache against the
         fp32 reference; logit_scale shrinks the softmax scale."""
         prefix_len, extend_len = 200, _TOKENS - 200
         with get_context().override_server_args():
             torch.manual_seed(0)
-            backend, pool = _make_backend(attention_chunk_size=chunk_size)
+            backend, pool = _make_backend(attention_chunk_size=chunk_size, page=page)
             layer = RadixAttention(
                 _HEADS,
                 _HEAD_DIM,
@@ -147,15 +154,15 @@ class TestFA4FP8KVPrefill(CustomTestCase):
 
             # A first chunk fills the prefix; the second reads it from the cache.
             for start, length in ((0, prefix_len), (prefix_len, extend_len)):
-                batch = _extend_batch(start, length)
+                batch = _extend_batch(start, length, page)
                 backend.init_forward_metadata(batch)
                 rows = slice(start, start + length)
                 out = backend.forward_extend(q[rows], k[rows], v[rows], layer, batch)
             self.assertEqual(out.dtype, torch.bfloat16)
 
             k_scale, v_scale = kv_scales or (1.0, 1.0)
-            k_cache = pool.get_key_buffer(0)[1 : _TOKENS + 1].float() * k_scale
-            v_cache = pool.get_value_buffer(0)[1 : _TOKENS + 1].float() * v_scale
+            k_cache = pool.get_key_buffer(0)[page : page + _TOKENS].float() * k_scale
+            v_cache = pool.get_value_buffer(0)[page : page + _TOKENS].float() * v_scale
             ref = _reference(
                 q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling, chunk_size
             )
@@ -180,37 +187,25 @@ class TestFA4FP8KVPrefill(CustomTestCase):
                 err = self._extend_error(kv_scales, logit_scale=0.1, chunk_size=128)
                 self.assertLess(err, 0.05)
 
-    def test_unit_descales_are_cached_per_stream_and_never_during_capture(self):
-        """The ones that fill missing FP8 descales come from a buffer per (device,
-        stream, KV heads), so a hit is ordered after its fill; graph capture gets
-        a fresh tensor, never a cached one."""
-        from sglang.kernels.ops.attention.flash_attn.cute import interface
-
-        first = interface._unit_descale((3, 2), "cuda")
-        again = interface._unit_descale((5, 2), "cuda")
-        self.assertEqual(first.data_ptr(), again.data_ptr())
-        self.assertTrue(torch.equal(again, torch.ones(5, 2, device="cuda")))
-        side = torch.cuda.Stream()
-        with torch.cuda.stream(side):
-            other = interface._unit_descale((3, 2), "cuda")
-        self.assertNotEqual(other.data_ptr(), first.data_ptr())
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = interface._unit_descale((3, 2), "cuda")
-        self.assertNotIn(
-            captured.data_ptr(),
-            [buf.data_ptr() for buf in interface._unit_descales.values()],
-        )
-
-    def test_extend_with_unit_logits_saturation_regression(self):
-        """Interim saturation regression at unit logits. The vendored FA4 kernel
-        saturates P before its FP8 P@V convert, so the bound is loose."""
+    def test_extend_with_unit_logits(self):
+        """Unit logits at page size 128, the layout SM100 FA4 serves."""
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales)
-                # Measured: 0.21 on the vendored kernel (P saturates before its FP8
-                # convert), 0.02 with Dao-AILab/flash-attention's fix for that, and 0.70
-                # with misplaced descales. Tighten to 0.05 once the FA4 kernel has the fix.
+                # Measured: 0.022 either way; 0.79 at k/v scales 0.5 / 2.0 with
+                # misplaced descales (no q_descale filled in).
+                self.assertLess(err, 0.05)
+
+    def test_extend_with_unit_logits_saturation_regression_interim(self):
+        """INTERIM saturation regression. At page size 1 this input makes the
+        vendored FA4 kernel saturate P before its FP8 P@V convert (the cause of
+        the FA4 FP8 decode accuracy loss), so the bound is loose on purpose."""
+        for kv_scales in (None, (0.5, 2.0)):
+            with self.subTest(kv_scales=kv_scales):
+                err = self._extend_error(kv_scales, page=1)
+                # Measured: 0.21 on the vendored kernel, 0.02 with Dao-AILab/
+                # flash-attention's saturation fix, and 0.70 with misplaced
+                # descales. Tighten to 0.05 once the FA4 kernel has the fix.
                 self.assertLess(err, 0.35)
 
     def test_fp16_model_is_rejected_at_startup(self):

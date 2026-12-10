@@ -85,6 +85,15 @@ if TYPE_CHECKING:
 
 from sgl_kernel import merge_state_v2
 
+# Per-tensor-scaled FP8 KV caches: Q is cast to the cache dtype and k/v descales
+# apply (fnuz on ROCm).
+_FP8_KV_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+)
+
 
 def _load_fa4_kernels(device_capability):
     """FA4 (varlen, kvcache, runtime policy) for this device."""
@@ -477,8 +486,13 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use --dtype bfloat16, a BF16 KV cache, or --attention-backend "
                 "trtllm_mha."
             )
-        if fa4_reads_fp8_cache and self.kv_cache_dtype == torch.float8_e4m3fn:
-            # The vendored SM100 kernel can saturate P in its FP8 P@V.
+        if (
+            fa4_reads_fp8_cache
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.use_mla
+        ):
+            # The vendored dense SM100 kernel can saturate P in its FP8 P@V
+            # (absorbed MLA runs a separate kernel).
             print_warning_once(
                 "FA4 with an fp8_e4m3 KV cache on SM100 can lose accuracy on some "
                 "models (P saturates in the FA4 kernel's FP8 P@V) until the FA4 "
@@ -1914,7 +1928,9 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
+        # Gate on the pool's dtype, not its label: a "bf16" or "auto" label can
+        # hold a 16-bit pool while the layers still carry FP8 checkpoint scales.
+        if self.kv_cache_dtype not in _FP8_KV_DTYPES or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
         quantize_q = not fa4_casts_kv and layer.head_dim <= 256
