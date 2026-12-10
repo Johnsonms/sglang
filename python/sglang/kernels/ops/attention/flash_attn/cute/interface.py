@@ -252,20 +252,27 @@ def _check_fp8_kv_dequant_args(
             )
 
 
-# (device, num_head_kv) -> read-only ones of shape (rows, num_head_kv); grown
-# buffers stay alive because captured CUDA graphs may still point at them.
+# (device index, stream, num_head_kv) -> ones of shape (rows, num_head_kv), never
+# written after the fill. Keyed by stream like _shear_bias_workspace, so a hit is
+# stream-ordered after the fill that made it. Grown buffers stay alive because
+# captured CUDA graphs may still point at them.
 _unit_descales: dict = {}
 _retired_unit_descales: list = []
 
 
 def _unit_descale(shape, device):
+    # Bypassed under graph capture (a buffer filled during capture holds ones only
+    # after replay) and fake mode (a fake tensor must not be cached or mixed in).
+    if is_fake_mode() or torch.cuda.is_current_stream_capturing():
+        return torch.ones(shape, dtype=torch.float32, device=device)
     batch, heads = shape
-    key = (torch.device(device), heads)
+    device = torch.device(device)
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    key = (device_index, _get_current_stream_raw(device_index), heads)
     buf = _unit_descales.get(key)
     if buf is None or buf.shape[0] < batch:
-        if is_fake_mode() or torch.cuda.is_current_stream_capturing():
-            # A buffer filled during capture holds ones only after replay.
-            return torch.ones(shape, dtype=torch.float32, device=device)
         if buf is not None:
             _retired_unit_descales.append(buf)
         rows = max(batch, 2 * buf.shape[0] if buf is not None else 256)

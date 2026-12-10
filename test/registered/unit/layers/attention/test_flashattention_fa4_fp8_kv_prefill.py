@@ -22,7 +22,9 @@ _CACHE_DTYPE = torch.float8_e4m3fn
 _TOKENS, _HEADS, _KV_HEADS, _HEAD_DIM = 320, 8, 2, 128
 
 
-def _make_backend(model_dtype=torch.bfloat16, **backend_kwargs):
+def _make_backend(
+    model_dtype=torch.bfloat16, attention_chunk_size=None, **backend_kwargs
+):
     size = _TOKENS + 1
     pool = MHATokenToKVPool(
         size=size,
@@ -46,7 +48,7 @@ def _make_backend(model_dtype=torch.bfloat16, **backend_kwargs):
             is_encoder_decoder=False,
             context_len=size,
             attention_arch=AttentionArch.MHA,
-            is_local_attention_model=False,
+            is_local_attention_model=attention_chunk_size is not None,
             head_dim=_HEAD_DIM,
             hf_text_config=SimpleNamespace(num_attention_heads=_HEADS),
             get_num_kv_heads=lambda _: _KV_HEADS,
@@ -58,6 +60,7 @@ def _make_backend(model_dtype=torch.bfloat16, **backend_kwargs):
         kv_cache_dtype=_CACHE_DTYPE,
         kv_cache_dtype_str="fp8_e4m3",
         page_size=1,
+        attention_chunk_size=attention_chunk_size,
         is_draft_worker=False,
         runner_ids=RunnerIds(
             req_to_token=req_pool.req_to_token,
@@ -90,15 +93,19 @@ def _extend_batch(prefix_len, extend_len):
     )
 
 
-def _reference(q, k_cache, v_cache, prefix_len, scaling):
-    """Causal attention of the FP8-rounded Q over the dequantized cache."""
+def _reference(q, k_cache, v_cache, prefix_len, scaling, chunk_size=None):
+    """Causal attention of the FP8-rounded Q over the dequantized cache; with
+    chunk_size, each query sees only keys in its own attention chunk."""
     group = _HEADS // _KV_HEADS
     qf = q.to(_CACHE_DTYPE).float()
     kf = k_cache.float().repeat_interleave(group, 1)
     vf = v_cache.float().repeat_interleave(group, 1)
     scores = torch.einsum("qhd,khd->hqk", qf, kf) * scaling
     rows = prefix_len + torch.arange(q.shape[0], device="cuda")
-    mask = torch.arange(k_cache.shape[0], device="cuda")[None, :] > rows[:, None]
+    cols = torch.arange(k_cache.shape[0], device="cuda")
+    mask = cols[None, :] > rows[:, None]
+    if chunk_size is not None:
+        mask |= (cols[None, :] // chunk_size) != (rows[:, None] // chunk_size)
     scores.masked_fill_(mask[None], -torch.inf)
     return torch.einsum("hqk,khd->qhd", scores.softmax(-1), vf)
 
@@ -111,19 +118,20 @@ class TestFA4FP8KVPrefill(CustomTestCase):
     """BUG REGRESSION. FA4 prefill over an fp8_e4m3 KV cache on SM100 must run
     (it rejected the BF16 Q) and honor the per-layer k/v scales."""
 
-    def _extend_error(self, kv_scales, logit_scale=1.0):
+    def _extend_error(self, kv_scales, logit_scale=1.0, chunk_size=None):
         """Relative L2 error of a two-chunk extend over the FP8 cache against the
         fp32 reference; logit_scale shrinks the softmax scale."""
         prefix_len, extend_len = 200, _TOKENS - 200
         with get_context().override_server_args():
             torch.manual_seed(0)
-            backend, pool = _make_backend()
+            backend, pool = _make_backend(attention_chunk_size=chunk_size)
             layer = RadixAttention(
                 _HEADS,
                 _HEAD_DIM,
                 logit_scale * _HEAD_DIM**-0.5,
                 num_kv_heads=_KV_HEADS,
                 layer_id=0,
+                use_irope=chunk_size is not None,
             )
             if kv_scales is not None:
                 layer.k_scale = torch.tensor(kv_scales[0], device="cuda")
@@ -149,7 +157,7 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             k_cache = pool.get_key_buffer(0)[1 : _TOKENS + 1].float() * k_scale
             v_cache = pool.get_value_buffer(0)[1 : _TOKENS + 1].float() * v_scale
             ref = _reference(
-                q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling
+                q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling, chunk_size
             )
             return ((out.view_as(ref).float() - ref).norm() / ref.norm()).item()
 
@@ -162,6 +170,37 @@ class TestFA4FP8KVPrefill(CustomTestCase):
                 # Measured: 0.023 either way; 0.50 at k/v scales 0.5 / 2.0 with
                 # misplaced descales (no q_descale filled in).
                 self.assertLess(err, 0.05)
+
+    def test_local_attention_extend_spans_several_chunks(self):
+        """Chunked local attention (use_irope) splits each request into virtual
+        batches, one per attention chunk; the per-layer k/v descales must follow
+        that batch. Chunks of 128 split both extend chunks (0-199, 200-319)."""
+        for kv_scales in (None, (0.5, 2.0)):
+            with self.subTest(kv_scales=kv_scales):
+                err = self._extend_error(kv_scales, logit_scale=0.1, chunk_size=128)
+                self.assertLess(err, 0.05)
+
+    def test_unit_descales_are_cached_per_stream_and_never_during_capture(self):
+        """The ones that fill missing FP8 descales come from a buffer per (device,
+        stream, KV heads), so a hit is ordered after its fill; graph capture gets
+        a fresh tensor, never a cached one."""
+        from sglang.kernels.ops.attention.flash_attn.cute import interface
+
+        first = interface._unit_descale((3, 2), "cuda")
+        again = interface._unit_descale((5, 2), "cuda")
+        self.assertEqual(first.data_ptr(), again.data_ptr())
+        self.assertTrue(torch.equal(again, torch.ones(5, 2, device="cuda")))
+        side = torch.cuda.Stream()
+        with torch.cuda.stream(side):
+            other = interface._unit_descale((3, 2), "cuda")
+        self.assertNotEqual(other.data_ptr(), first.data_ptr())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = interface._unit_descale((3, 2), "cuda")
+        self.assertNotIn(
+            captured.data_ptr(),
+            [buf.data_ptr() for buf in interface._unit_descales.values()],
+        )
 
     def test_extend_with_unit_logits_saturation_regression(self):
         """Interim saturation regression at unit logits. The vendored FA4 kernel
