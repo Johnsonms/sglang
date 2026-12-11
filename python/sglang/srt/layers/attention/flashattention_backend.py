@@ -485,19 +485,6 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use --dtype bfloat16, a BF16 KV cache, or --attention-backend "
                 "trtllm_mha."
             )
-        if (
-            fa4_reads_fp8_cache
-            and self.kv_cache_dtype == torch.float8_e4m3fn
-            and not self.use_mla
-        ):
-            # Measured GSM8K loss with e4m3 and FA4 on SM100. Suspected cause:
-            # P saturating in the vendored dense kernel's FP8 P@V (absorbed MLA
-            # runs a separate kernel). trtllm_mha serves e4m3 but rejects e5m2.
-            raise ValueError(
-                "FA4 with an fp8_e4m3 KV cache on SM100 can lose accuracy "
-                "(measured on GSM8K). Use --kv-cache-dtype fp8_e5m2, "
-                "--attention-backend trtllm_mha, or a BF16 KV cache."
-            )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.

@@ -1,3 +1,4 @@
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -16,14 +17,18 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
-# FA4 on SM100 serves an fp8_e5m2 cache and rejects fp8_e4m3 at start-up.
+# FA4 on SM100 serves fp8_e5m2 and fp8_e4m3 caches.
 _CACHE_DTYPE = torch.float8_e5m2
+_CACHE_DTYPES = (torch.float8_e5m2, torch.float8_e4m3fn)
 _CACHE_DTYPE_STR = {torch.float8_e5m2: "fp8_e5m2", torch.float8_e4m3fn: "fp8_e4m3"}
 _TOKENS, _HEADS, _KV_HEADS, _HEAD_DIM = 320, 8, 2, 128
 # Non-MLA FA4 on SM100 runs with page size 128. The request's tokens start at
 # slot `page` (page 1) and its row spans _ROW_WIDTH slots.
 _PAGE = 128
 _ROW_WIDTH = 3 * _PAGE
+# Relative L2 error bounds of the extend tests, above the measured errors noted
+# at each test (e4m3 keeps 3 mantissa bits, e5m2 2).
+_BOUNDS = {torch.float8_e5m2: 0.07, torch.float8_e4m3fn: 0.035}
 
 
 def _make_backend(
@@ -102,11 +107,11 @@ def _extend_batch(prefix_len, extend_len, page):
     )
 
 
-def _reference(q, k_cache, v_cache, prefix_len, scaling, chunk_size=None):
+def _reference(q, k_cache, v_cache, prefix_len, scaling, chunk_size, cache_dtype):
     """Causal attention of the FP8-rounded Q over the dequantized cache; with
     chunk_size, each query sees only keys in its own attention chunk."""
     group = _HEADS // _KV_HEADS
-    qf = q.to(_CACHE_DTYPE).float()
+    qf = q.to(cache_dtype).float()
     kf = k_cache.float().repeat_interleave(group, 1)
     vf = v_cache.float().repeat_interleave(group, 1)
     scores = torch.einsum("qhd,khd->hqk", qf, kf) * scaling
@@ -124,17 +129,21 @@ def _reference(q, k_cache, v_cache, prefix_len, scaling, chunk_size=None):
     "FA4 prefill reads an FP8 KV cache with an FP8 Q on SM100 only.",
 )
 class TestFA4FP8KVPrefill(CustomTestCase):
-    """BUG REGRESSION. FA4 prefill over an fp8_e5m2 KV cache on SM100 must run
-    (it rejected the BF16 Q) and honor the per-layer k/v scales; fp8_e4m3 is
-    refused at start-up."""
+    """BUG REGRESSION. FA4 prefill over an fp8_e5m2 or fp8_e4m3 KV cache on SM100
+    must run (it rejected the BF16 Q), honor the per-layer k/v scales and match
+    the reference (fp8_e4m3 lost accuracy to a saturating P in the kernel)."""
 
-    def _extend_error(self, kv_scales, logit_scale=1.0, chunk_size=None, page=_PAGE):
+    def _extend_error(
+        self, kv_scales, cache_dtype, logit_scale=1.0, chunk_size=None, page=_PAGE
+    ):
         """Relative L2 error of a two-chunk extend over the FP8 cache against the
         fp32 reference; logit_scale shrinks the softmax scale."""
         prefix_len, extend_len = 200, _TOKENS - 200
         with get_context().override_server_args():
             torch.manual_seed(0)
-            backend, pool = _make_backend(attention_chunk_size=chunk_size, page=page)
+            backend, pool = _make_backend(
+                attention_chunk_size=chunk_size, page=page, cache_dtype=cache_dtype
+            )
             layer = RadixAttention(
                 _HEADS,
                 _HEAD_DIM,
@@ -167,45 +176,89 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             k_cache = pool.get_key_buffer(0)[page : page + _TOKENS].float() * k_scale
             v_cache = pool.get_value_buffer(0)[page : page + _TOKENS].float() * v_scale
             ref = _reference(
-                q[prefix_len:], k_cache, v_cache, prefix_len, layer.scaling, chunk_size
+                q[prefix_len:],
+                k_cache,
+                v_cache,
+                prefix_len,
+                layer.scaling,
+                chunk_size,
+                cache_dtype,
             )
             return ((out.view_as(ref).float() - ref).norm() / ref.norm()).item()
 
+    def _check_extend(self, **kwargs):
+        for cache_dtype in _CACHE_DTYPES:
+            for kv_scales in (None, (0.5, 2.0)):
+                with self.subTest(cache_dtype=cache_dtype, kv_scales=kv_scales):
+                    err = self._extend_error(kv_scales, cache_dtype, **kwargs)
+                    self.assertLess(err, _BOUNDS[cache_dtype])
+
     def test_extend_over_an_fp8_cache_matches_the_dequantized_reference(self):
         """Small logits: this pins the FP8 Q path and the k/v descales."""
-        for kv_scales in (None, (0.5, 2.0)):
-            with self.subTest(kv_scales=kv_scales):
-                err = self._extend_error(kv_scales, logit_scale=0.1)
-                # Measured on SM103: 0.046 either way (e5m2 keeps 2 mantissa bits).
-                self.assertLess(err, 0.07)
+        # Measured on SM103: e5m2 0.046 either way (e5m2 keeps 2 mantissa bits).
+        # Measured on SM100: e5m2 0.046, e4m3 0.023, either way.
+        self._check_extend(logit_scale=0.1)
 
     def test_local_attention_extend_spans_several_chunks(self):
         """Chunked local attention (use_irope) splits each request into virtual
         batches, one per attention chunk; the per-layer k/v descales must follow
         that batch. Chunks of 128 split both extend chunks (0-199, 200-319)."""
-        for kv_scales in (None, (0.5, 2.0)):
-            with self.subTest(kv_scales=kv_scales):
-                err = self._extend_error(kv_scales, logit_scale=0.1, chunk_size=128)
-                # Measured on SM103: 0.035 either way.
-                self.assertLess(err, 0.07)
+        # Measured on SM103: e5m2 0.035 either way.
+        # Measured on SM100: e5m2 0.035, e4m3 0.017, either way.
+        self._check_extend(logit_scale=0.1, chunk_size=128)
 
     def test_extend_with_unit_logits(self):
         """Unit logits at page size 128, the layout SM100 FA4 serves."""
-        for kv_scales in (None, (0.5, 2.0)):
-            with self.subTest(kv_scales=kv_scales):
-                err = self._extend_error(kv_scales)
-                # Measured on SM103: 0.044 either way.
-                self.assertLess(err, 0.07)
+        # Measured on SM103: e5m2 0.044 either way.
+        # Measured on SM100: e5m2 0.044, e4m3 0.022, either way.
+        self._check_extend()
 
     def test_extend_with_unit_logits_page_1(self):
-        """At page size 1 this input measured 0.21 error over an fp8_e4m3 cache,
-        one reason e4m3 is refused (suspected cause: P saturating in the vendored
-        kernel's FP8 P@V); e5m2 stays within the bound."""
-        for kv_scales in (None, (0.5, 2.0)):
-            with self.subTest(kv_scales=kv_scales):
-                err = self._extend_error(kv_scales, page=1)
-                # Measured on SM103: 0.050 either way.
-                self.assertLess(err, 0.07)
+        """BUG REGRESSION. At page size 1 this input measured 0.21 error over an
+        fp8_e4m3 cache while the kernel let the row max lag (P saturated in its
+        FP8 P@V)."""
+        # Measured on SM103: e5m2 0.050 either way.
+        # Measured on SM100: e5m2 0.045, e4m3 0.023, either way (0.050 and 0.21
+        # with the lag).
+        self._check_extend(page=1)
+
+    def test_row_max_rising_in_a_later_kv_tile(self):
+        """BUG REGRESSION. The SM100 kernel visits KV tiles (128 keys) last to
+        first and kept a stale row max when a later tile raised it by up to 4
+        log2 units, so P (256 at the row max) passed fp8_e4m3's 448 and the
+        output shrank. Key 20 (tile 0) scores 2 log2 units above key 138."""
+        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+            flash_attn_varlen_func,
+        )
+
+        for cache_dtype in _CACHE_DTYPES:
+            with self.subTest(cache_dtype=cache_dtype):
+                torch.manual_seed(0)
+                q = torch.zeros(4, 1, _HEAD_DIM, device="cuda")
+                k = torch.zeros(2 * 128, 1, _HEAD_DIM, device="cuda")
+                q[..., 0], q[..., 1], k[..., 1] = 1.0, 16.0, -16.0
+                k[138, 0, :2] = torch.tensor([2.0, 0.0])
+                k[20, 0, :2] = torch.tensor([3.0, 0.0])
+                q, k, v = (t.to(cache_dtype) for t in (q, k, torch.randn_like(k)))
+                scale = 2.0 * math.log(2)
+                ends = lambda n: torch.tensor([0, n], device="cuda", dtype=torch.int32)
+                out, _ = flash_attn_varlen_func(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=ends(4),
+                    cu_seqlens_k=ends(256),
+                    max_seqlen_q=4,
+                    max_seqlen_k=256,
+                    softmax_scale=scale,
+                    k_descale=torch.ones(1, 1, device="cuda"),
+                    v_descale=torch.ones(1, 1, device="cuda"),
+                )
+                scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * scale
+                ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v.float())
+                err = ((out.float() - ref).norm() / ref.norm()).item()
+                # Measured on SM100: 0.002 for both (e4m3 0.54 with the lag).
+                self.assertLess(err, 0.05)
 
     def test_fp16_model_is_rejected_at_startup(self):
         """BUG REGRESSION. FA4 returns BF16 for FP8 Q/K/V, which an FP16 model's
@@ -227,16 +280,7 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             backend, _ = _make_backend(model_dtype=torch.float16)
             self.assertTrue(backend.fa_skip_kv_cache)
 
-    def test_fp8_e4m3_cache_is_rejected_at_startup(self):
-        """FA4 over an fp8_e4m3 cache lost GSM8K accuracy on SM100 (about 15 points
-        on Llama-3.1-8B), so the backend refuses the setup and names the ways out."""
-        with get_context().override_server_args():
-            with self.assertRaisesRegex(ValueError, "--attention-backend trtllm_mha"):
-                _make_backend(cache_dtype=torch.float8_e4m3fn)
-
-    def test_mla_over_an_fp8_e4m3_cache_is_not_refused(self):
-        """Absorbed MLA runs a separate kernel, so the fp8_e4m3 refusal is for
-        the dense path only."""
+    def test_mla_over_an_fp8_e4m3_cache_is_accepted(self):
         with get_context().override_server_args():
             backend, _ = _make_backend(
                 cache_dtype=torch.float8_e4m3fn, attention_arch=AttentionArch.MLA
@@ -251,8 +295,7 @@ class TestFA4FP8KVPrefill(CustomTestCase):
 
     def test_backend_that_runs_no_attention_skips_the_fp8_checks(self):
         """minicpm_flashinfer keeps this backend for metadata and cache views but
-        runs attention in FlashInfer, so neither the fp8_e4m3 nor the FP16
-        rejection applies."""
+        runs attention in FlashInfer, so the FP16 rejection does not apply."""
         with get_context().override_server_args():
             _make_backend(
                 model_dtype=torch.float16,
