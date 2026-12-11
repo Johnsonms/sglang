@@ -485,6 +485,12 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use --dtype bfloat16, a BF16 KV cache, or --attention-backend "
                 "trtllm_mha."
             )
+        if fa4_reads_fp8_cache and not self.use_mla and model_head_dim == 256:
+            # head_dim 256 runs a dedicated SM100 kernel that takes no descales.
+            raise ValueError(
+                f"FA4 with a {self.kv_cache_dtype_str} KV cache on SM100 does not "
+                "support head_dim 256. Use another attention backend."
+            )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
         # attention modes can change live cache_seqlens/num_splits across ranks.

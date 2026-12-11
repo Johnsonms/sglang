@@ -37,6 +37,7 @@ def _make_backend(
     page=_PAGE,
     cache_dtype=_CACHE_DTYPE,
     attention_arch=AttentionArch.MHA,
+    head_dim=_HEAD_DIM,
     **backend_kwargs,
 ):
     size = page + _ROW_WIDTH
@@ -45,7 +46,7 @@ def _make_backend(
         page_size=page,
         dtype=cache_dtype,
         head_num=_KV_HEADS,
-        head_dim=_HEAD_DIM,
+        head_dim=head_dim,
         layer_num=1,
         device="cuda",
         enable_memory_saver=False,
@@ -63,7 +64,7 @@ def _make_backend(
             context_len=_ROW_WIDTH,
             attention_arch=attention_arch,
             is_local_attention_model=attention_chunk_size is not None,
-            head_dim=_HEAD_DIM,
+            head_dim=head_dim,
             hf_text_config=SimpleNamespace(num_attention_heads=_HEADS),
             get_num_kv_heads=lambda _: _KV_HEADS,
         ),
@@ -280,18 +281,24 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             backend, _ = _make_backend(model_dtype=torch.float16)
             self.assertTrue(backend.fa_skip_kv_cache)
 
+    def test_head_dim_256_is_rejected_at_startup(self):
+        """head_dim 256 runs a dedicated SM100 kernel that takes no descales, so
+        the backend refuses an FP8 cache there instead of failing in the kernel."""
+        for cache_dtype in _CACHE_DTYPES:
+            with self.subTest(cache_dtype=cache_dtype):
+                with get_context().override_server_args():
+                    with self.assertRaisesRegex(ValueError, "head_dim 256"):
+                        _make_backend(cache_dtype=cache_dtype, head_dim=256)
+
     def test_mla_over_an_fp8_e4m3_cache_is_accepted(self):
+        """Absorbed MLA runs a separate kernel; the FP8 checks above are for the
+        dense path."""
         with get_context().override_server_args():
             backend, _ = _make_backend(
                 cache_dtype=torch.float8_e4m3fn, attention_arch=AttentionArch.MLA
             )
         self.assertTrue(backend.use_mla)
         self.assertEqual(backend.kv_cache_dtype, torch.float8_e4m3fn)
-
-    def test_fp8_e5m2_cache_is_served(self):
-        with get_context().override_server_args():
-            backend, _ = _make_backend(cache_dtype=torch.float8_e5m2)
-        self.assertEqual(backend.kv_cache_dtype, torch.float8_e5m2)
 
     def test_backend_that_runs_no_attention_skips_the_fp8_checks(self):
         """minicpm_flashinfer keeps this backend for metadata and cache views but
