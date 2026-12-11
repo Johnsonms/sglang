@@ -67,7 +67,6 @@ from sglang.srt.speculative.ragged_verify import (
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
-from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -473,12 +472,11 @@ class FlashAttentionBackend(AttentionBackend):
             and not self.use_mla
         ):
             # The vendored dense SM100 kernel can saturate P in its FP8 P@V
-            # (absorbed MLA runs a separate kernel).
-            print_warning_once(
-                "FA4 with an fp8_e4m3 KV cache on SM100 can lose accuracy on some "
-                "models (P saturates in the FA4 kernel's FP8 P@V) until the FA4 "
-                "kernel fix lands. Use --attention-backend trtllm_mha or a BF16 KV "
-                "cache if accuracy drops."
+            # (absorbed MLA runs a separate kernel); e5m2 has the range for it.
+            raise ValueError(
+                "FA4 with an fp8_e4m3 KV cache on SM100 loses accuracy (P saturates "
+                "in the FA4 kernel's FP8 P@V). Use --attention-backend trtllm_mha, "
+                "--kv-cache-dtype fp8_e5m2, or a BF16 KV cache."
             )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
