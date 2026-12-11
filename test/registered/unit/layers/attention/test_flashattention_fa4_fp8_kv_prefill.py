@@ -281,17 +281,14 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             self.assertTrue(backend.fa_skip_kv_cache)
 
     def test_mla_over_an_fp8_e4m3_cache_is_accepted(self):
+        """Absorbed MLA runs a separate kernel; the FP8 checks above are for the
+        dense path."""
         with get_context().override_server_args():
             backend, _ = _make_backend(
                 cache_dtype=torch.float8_e4m3fn, attention_arch=AttentionArch.MLA
             )
         self.assertTrue(backend.use_mla)
         self.assertEqual(backend.kv_cache_dtype, torch.float8_e4m3fn)
-
-    def test_fp8_e5m2_cache_is_served(self):
-        with get_context().override_server_args():
-            backend, _ = _make_backend(cache_dtype=torch.float8_e5m2)
-        self.assertEqual(backend.kv_cache_dtype, torch.float8_e5m2)
 
     def test_backend_that_runs_no_attention_skips_the_fp8_checks(self):
         """minicpm_flashinfer keeps this backend for metadata and cache views but

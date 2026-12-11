@@ -210,6 +210,15 @@ class SfS2TCopies(NamedTuple):
     tCsSFK_s2t: cute.Tensor
     tCtSFK_s2t: cute.Tensor
 
+# log2 of the largest finite value of each dtype P is cast to before P @ V.
+# P reaches 2^(max_offset + rescale_threshold); above the dtype max it saturates.
+_LOG2_P_DTYPE_MAX = {
+    cutlass.Float8E4M3FN: math.log2(448.0),
+    cutlass.Float8E5M2: math.log2(57344.0),
+    cutlass.Float16: math.log2(65504.0),
+    cutlass.BFloat16: math.log2(3.3895313892515355e38),
+}
+
 
 class FlashAttentionForwardSm100:
 
@@ -3963,10 +3972,16 @@ class FlashAttentionForwardSm100:
 
             # 8-bit V: P = 2^(score - row_max + 8) is cast to V's FP8 type, and
             # fp8_e4m3 tops out at 448, so the row max must be kept current (no
-            # lag). Same change as Dao-AILab/flash-attention 849f660f ("Numeric
-            # tweaks to fp8").
+            # lag). Same change and guard as Dao-AILab/flash-attention 849f660f
+            # ("Numeric tweaks to fp8").
             rescale_threshold = (
                 8.0 if const_expr(self.v_mma_dtype.width == 16) else 0.0
+            )
+            assert (
+                max_offset + rescale_threshold < _LOG2_P_DTYPE_MAX[self.v_mma_dtype]
+            ), (
+                f"max_offset ({max_offset}) + rescale_threshold ({rescale_threshold}) "
+                f"must stay below log2 of the largest {self.v_mma_dtype} value, or P saturates"
             )
             softmax = SoftmaxSm100.create(
                 softmax_scale_log2_eff,
