@@ -3961,10 +3961,12 @@ class FlashAttentionForwardSm100:
                 softmax_scale_log2_eff = softmax_scale_log2
                 softmax_scale_eff = softmax_scale * qk_descale
 
+            # 8-bit V: P = 2^(score - row_max + 8) is cast to V's FP8 type, and
+            # fp8_e4m3 tops out at 448, so the row max must be kept current (no
+            # lag). Same change as Dao-AILab/flash-attention 849f660f ("Numeric
+            # tweaks to fp8").
             rescale_threshold = (
-                8.0
-                if const_expr(self.v_mma_dtype.width == 16)
-                else 4.0 if const_expr(self.v_mma_dtype.width == 8) else 0.0
+                8.0 if const_expr(self.v_mma_dtype.width == 16) else 0.0
             )
             softmax = SoftmaxSm100.create(
                 softmax_scale_log2_eff,
