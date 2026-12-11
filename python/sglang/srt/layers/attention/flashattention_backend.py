@@ -490,12 +490,13 @@ class FlashAttentionBackend(AttentionBackend):
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and not self.use_mla
         ):
-            # The vendored dense SM100 kernel can saturate P in its FP8 P@V
-            # (absorbed MLA runs a separate kernel); e5m2 has the range for it.
+            # Measured GSM8K loss with e4m3 and FA4 on SM100. Suspected cause:
+            # P saturating in the vendored dense kernel's FP8 P@V (absorbed MLA
+            # runs a separate kernel). trtllm_mha serves e4m3 but rejects e5m2.
             raise ValueError(
-                "FA4 with an fp8_e4m3 KV cache on SM100 loses accuracy (P saturates "
-                "in the FA4 kernel's FP8 P@V). Use --attention-backend trtllm_mha, "
-                "--kv-cache-dtype fp8_e5m2, or a BF16 KV cache."
+                "FA4 with an fp8_e4m3 KV cache on SM100 can lose accuracy "
+                "(measured on GSM8K). Use --kv-cache-dtype fp8_e5m2, "
+                "--attention-backend trtllm_mha, or a BF16 KV cache."
             )
 
         # Skip the FA3 scheduler_metadata precompute (PR #21104) when distributed
