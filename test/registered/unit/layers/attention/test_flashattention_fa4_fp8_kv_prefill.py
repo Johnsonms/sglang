@@ -1,11 +1,9 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers.attention import flashattention_backend as fa_backend_module
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -18,7 +16,9 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
-_CACHE_DTYPE = torch.float8_e4m3fn
+# FA4 on SM100 serves an fp8_e5m2 cache and rejects fp8_e4m3 at start-up.
+_CACHE_DTYPE = torch.float8_e5m2
+_CACHE_DTYPE_STR = {torch.float8_e5m2: "fp8_e5m2", torch.float8_e4m3fn: "fp8_e4m3"}
 _TOKENS, _HEADS, _KV_HEADS, _HEAD_DIM = 320, 8, 2, 128
 # Non-MLA FA4 on SM100 runs with page size 128. The request's tokens start at
 # slot `page` (page 1) and its row spans _ROW_WIDTH slots.
@@ -30,13 +30,14 @@ def _make_backend(
     model_dtype=torch.bfloat16,
     attention_chunk_size=None,
     page=_PAGE,
+    cache_dtype=_CACHE_DTYPE,
     **backend_kwargs,
 ):
     size = page + _ROW_WIDTH
     pool = MHATokenToKVPool(
         size=size,
         page_size=page,
-        dtype=_CACHE_DTYPE,
+        dtype=cache_dtype,
         head_num=_KV_HEADS,
         head_dim=_HEAD_DIM,
         layer_num=1,
@@ -64,8 +65,8 @@ def _make_backend(
         dtype=model_dtype,
         req_to_token_pool=req_pool,
         token_to_kv_pool=pool,
-        kv_cache_dtype=_CACHE_DTYPE,
-        kv_cache_dtype_str="fp8_e4m3",
+        kv_cache_dtype=cache_dtype,
+        kv_cache_dtype_str=_CACHE_DTYPE_STR[cache_dtype],
         page_size=page,
         attention_chunk_size=attention_chunk_size,
         is_draft_worker=False,
@@ -122,8 +123,9 @@ def _reference(q, k_cache, v_cache, prefix_len, scaling, chunk_size=None):
     "FA4 prefill reads an FP8 KV cache with an FP8 Q on SM100 only.",
 )
 class TestFA4FP8KVPrefill(CustomTestCase):
-    """BUG REGRESSION. FA4 prefill over an fp8_e4m3 KV cache on SM100 must run
-    (it rejected the BF16 Q) and honor the per-layer k/v scales."""
+    """BUG REGRESSION. FA4 prefill over an fp8_e5m2 KV cache on SM100 must run
+    (it rejected the BF16 Q) and honor the per-layer k/v scales; fp8_e4m3 is
+    refused at start-up."""
 
     def _extend_error(self, kv_scales, logit_scale=1.0, chunk_size=None, page=_PAGE):
         """Relative L2 error of a two-chunk extend over the FP8 cache against the
@@ -169,14 +171,12 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             return ((out.view_as(ref).float() - ref).norm() / ref.norm()).item()
 
     def test_extend_over_an_fp8_cache_matches_the_dequantized_reference(self):
-        """Small logits keep P below e4m3's range, so this pins the FP8 Q path and
-        the k/v descales independently of the kernel's P saturation."""
+        """Small logits: this pins the FP8 Q path and the k/v descales."""
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales, logit_scale=0.1)
-                # Measured: 0.023 either way; 0.50 at k/v scales 0.5 / 2.0 with
-                # misplaced descales (no q_descale filled in).
-                self.assertLess(err, 0.05)
+                # Measured on SM103: 0.046 either way (e5m2 keeps 2 mantissa bits).
+                self.assertLess(err, 0.07)
 
     def test_local_attention_extend_spans_several_chunks(self):
         """Chunked local attention (use_irope) splits each request into virtual
@@ -185,28 +185,26 @@ class TestFA4FP8KVPrefill(CustomTestCase):
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales, logit_scale=0.1, chunk_size=128)
-                self.assertLess(err, 0.05)
+                # Measured on SM103: 0.035 either way.
+                self.assertLess(err, 0.07)
 
     def test_extend_with_unit_logits(self):
         """Unit logits at page size 128, the layout SM100 FA4 serves."""
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales)
-                # Measured: 0.022 either way; 0.79 at k/v scales 0.5 / 2.0 with
-                # misplaced descales (no q_descale filled in).
-                self.assertLess(err, 0.05)
+                # Measured on SM103: 0.044 either way.
+                self.assertLess(err, 0.07)
 
-    def test_extend_with_unit_logits_saturation_regression_interim(self):
-        """INTERIM saturation regression. At page size 1 this input makes the
-        vendored FA4 kernel saturate P before its FP8 P@V convert (the cause of
-        the FA4 FP8 decode accuracy loss), so the bound is loose on purpose."""
+    def test_extend_with_unit_logits_page_1(self):
+        """At page size 1 this input saturates P in the vendored kernel's FP8 P@V
+        over an fp8_e4m3 cache (0.21 error), which is why e4m3 is refused; e5m2's
+        range holds it."""
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales, page=1)
-                # Measured: 0.21 on the vendored kernel, 0.02 with Dao-AILab/
-                # flash-attention's saturation fix, and 0.70 with misplaced
-                # descales. Tighten to 0.05 once the FA4 kernel has the fix.
-                self.assertLess(err, 0.35)
+                # Measured on SM103: 0.050 either way.
+                self.assertLess(err, 0.07)
 
     def test_fp16_model_is_rejected_at_startup(self):
         """BUG REGRESSION. FA4 returns BF16 for FP8 Q/K/V, which an FP16 model's
@@ -228,27 +226,28 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             backend, _ = _make_backend(model_dtype=torch.float16)
             self.assertTrue(backend.fa_skip_kv_cache)
 
-    def test_fp8_e4m3_cache_warns_about_accuracy_at_startup(self):
-        """FA4 on an fp8_e4m3 cache serves, but its FP8 P@V can saturate P and lose
-        accuracy on some models; users get a warning that names the way out."""
-        with (
-            get_context().override_server_args(),
-            patch.object(fa_backend_module, "print_warning_once") as warn,
-        ):
-            _make_backend()
-        warn.assert_called_once()
-        self.assertIn("--attention-backend trtllm_mha", warn.call_args.args[0])
+    def test_fp8_e4m3_cache_is_rejected_at_startup(self):
+        """FA4's FP8 P@V saturates P over an fp8_e4m3 cache (about 15 GSM8K points
+        on Llama-3.1-8B), so the backend refuses the setup and names the ways out."""
+        with get_context().override_server_args():
+            with self.assertRaisesRegex(ValueError, "--attention-backend trtllm_mha"):
+                _make_backend(cache_dtype=torch.float8_e4m3fn)
+
+    def test_fp8_e5m2_cache_is_served(self):
+        with get_context().override_server_args():
+            backend, _ = _make_backend(cache_dtype=torch.float8_e5m2)
+        self.assertEqual(backend.kv_cache_dtype, torch.float8_e5m2)
 
     def test_backend_that_runs_no_attention_skips_the_fp8_checks(self):
         """minicpm_flashinfer keeps this backend for metadata and cache views but
-        runs attention in FlashInfer, so neither the FP8 accuracy warning nor the
-        FP16 rejection applies."""
-        with (
-            get_context().override_server_args(),
-            patch.object(fa_backend_module, "print_warning_once") as warn,
-        ):
-            _make_backend(model_dtype=torch.float16, runs_attention=False)
-        warn.assert_not_called()
+        runs attention in FlashInfer, so neither the fp8_e4m3 nor the FP16
+        rejection applies."""
+        with get_context().override_server_args():
+            _make_backend(
+                model_dtype=torch.float16,
+                cache_dtype=torch.float8_e4m3fn,
+                runs_attention=False,
+            )
 
 
 if __name__ == "__main__":
