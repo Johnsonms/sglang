@@ -31,6 +31,7 @@ def _make_backend(
     attention_chunk_size=None,
     page=_PAGE,
     cache_dtype=_CACHE_DTYPE,
+    attention_arch=AttentionArch.MHA,
     **backend_kwargs,
 ):
     size = page + _ROW_WIDTH
@@ -55,7 +56,7 @@ def _make_backend(
         model_config=SimpleNamespace(
             is_encoder_decoder=False,
             context_len=_ROW_WIDTH,
-            attention_arch=AttentionArch.MHA,
+            attention_arch=attention_arch,
             is_local_attention_model=attention_chunk_size is not None,
             head_dim=_HEAD_DIM,
             hf_text_config=SimpleNamespace(num_attention_heads=_HEADS),
@@ -227,11 +228,21 @@ class TestFA4FP8KVPrefill(CustomTestCase):
             self.assertTrue(backend.fa_skip_kv_cache)
 
     def test_fp8_e4m3_cache_is_rejected_at_startup(self):
-        """FA4's FP8 P@V saturates P over an fp8_e4m3 cache (about 15 GSM8K points
+        """FA4 over an fp8_e4m3 cache lost GSM8K accuracy on SM100 (about 15 points
         on Llama-3.1-8B), so the backend refuses the setup and names the ways out."""
         with get_context().override_server_args():
             with self.assertRaisesRegex(ValueError, "--attention-backend trtllm_mha"):
                 _make_backend(cache_dtype=torch.float8_e4m3fn)
+
+    def test_mla_over_an_fp8_e4m3_cache_is_not_refused(self):
+        """Absorbed MLA runs a separate kernel, so the fp8_e4m3 refusal is for
+        the dense path only."""
+        with get_context().override_server_args():
+            backend, _ = _make_backend(
+                cache_dtype=torch.float8_e4m3fn, attention_arch=AttentionArch.MLA
+            )
+        self.assertTrue(backend.use_mla)
+        self.assertEqual(backend.kv_cache_dtype, torch.float8_e4m3fn)
 
     def test_fp8_e5m2_cache_is_served(self):
         with get_context().override_server_args():
