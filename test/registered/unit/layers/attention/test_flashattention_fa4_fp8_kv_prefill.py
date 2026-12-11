@@ -198,9 +198,9 @@ class TestFA4FP8KVPrefill(CustomTestCase):
                 self.assertLess(err, 0.07)
 
     def test_extend_with_unit_logits_page_1(self):
-        """At page size 1 this input saturates P in the vendored kernel's FP8 P@V
-        over an fp8_e4m3 cache (0.21 error), which is why e4m3 is refused; e5m2's
-        range holds it."""
+        """At page size 1 this input measured 0.21 error over an fp8_e4m3 cache,
+        one reason e4m3 is refused (suspected cause: P saturating in the vendored
+        kernel's FP8 P@V); e5m2 stays within the bound."""
         for kv_scales in (None, (0.5, 2.0)):
             with self.subTest(kv_scales=kv_scales):
                 err = self._extend_error(kv_scales, page=1)
