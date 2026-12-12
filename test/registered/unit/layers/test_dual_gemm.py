@@ -815,6 +815,40 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                             actual = mlp(x)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_moe_shared_expert_keeps_unfused_path(self):
+        """A MoE shared expert is a Qwen2MoeMLP with a narrow gate_up, where the QuACK
+        prefill GEMM is slower than cuBLAS + silu_and_mul, so the MoE block turns
+        its DualGemm off: a prefill batch at the gate keeps the unfused path."""
+        from sglang.srt.models.interns2_mobius import InternS2MobiusLayerMlp
+
+        config = SimpleNamespace(
+            hidden_size=_HIDDEN_SIZE,
+            shared_expert_intermediate_size=_INTERMEDIATE_SIZE,
+            hidden_act="silu",
+        )
+        original_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            with (
+                get_parallel().override(tp_rank=0, tp_size=1),
+                patch("sglang.srt.layers.dual_gemm.get_exec", return_value=_EXECUTION),
+                patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64),
+            ):
+                shared_expert = InternS2MobiusLayerMlp(config, None, "").shared_expert
+        finally:
+            torch.set_default_dtype(original_dtype)
+        x = torch.randn((64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
+            self.assertIsNone(
+                shared_expert.dual_gemm.select(
+                    x, shared_expert.gate_up_proj, shared_expert.act_fn
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

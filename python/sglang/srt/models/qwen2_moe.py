@@ -421,6 +421,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     else {}
                 ),
             )
+            # Narrow gate_up (shared_expert_intermediate_size / TP columns): on B200 the
+            # QuACK prefill GEMM loses to cuBLAS + silu_and_mul below about 4M gate_up
+            # outputs per call, which covers these shapes at common prefill sizes.
+            self.shared_expert.dual_gemm.disable()
         else:
             self.shared_expert = None
         if _is_cpu and _is_cpu_amx_available:
