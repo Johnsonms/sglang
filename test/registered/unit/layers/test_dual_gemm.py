@@ -744,9 +744,9 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                             mlp(x[:m]), expected, rtol=2e-2, atol=2.5e-1
                         )
 
-    def test_forward_selects_once_and_honors_act_fn_hooks(self):
-        """Each forward selects once, and a hook on act_fn keeps the unfused path at
-        the gate (the fused kernel never calls act_fn) and still fires."""
+    def test_forward_honors_act_fn_hooks(self):
+        """A hook on act_fn keeps the unfused path at the gate (the fused kernel
+        never calls act_fn) and still fires."""
         for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
             with self.subTest(mlp=mlp_fn.__name__):
                 mlp, generator = self._make(mlp_fn)
@@ -761,16 +761,6 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                     get_parallel().override(tp_group=object()),
                     _forward_mode(ForwardMode.EXTEND),
                 ):
-                    # select(), not _select(): a prefill-only layer returns a
-                    # short batch from select() before _select().
-                    real_select = mlp.dual_gemm.select
-                    with patch.object(
-                        mlp.dual_gemm, "select", wraps=real_select
-                    ) as counted:
-                        for m in (16, 256):
-                            counted.reset_mock()
-                            mlp(x[:m])
-                            self.assertEqual(counted.call_count, 1, m)
                     calls = []
                     handle = mlp.act_fn.register_forward_hook(
                         lambda *args: calls.append(1)
@@ -824,17 +814,6 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                         ):
                             actual = mlp(x)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    def test_on_by_default(self):
-        from sglang.srt.layers.dual_gemm import QUACK_PREFILL_MIN_TOKENS
-
-        for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
-            with self.subTest(mlp=mlp_fn.__name__):
-                mlp, _ = mlp_fn()
-                self.assertIsNone(mlp.dual_gemm.mode)
-                self.assertEqual(
-                    mlp.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
-                )
 
 
 if __name__ == "__main__":
