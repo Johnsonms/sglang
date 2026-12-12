@@ -46,8 +46,7 @@ def _is_prefill_forward() -> bool:
     # padded to the peers' token count; those rows are still decode.
     if forward_batch is None:
         return False
-    mode = getattr(forward_batch, "logical_forward_mode", forward_batch.forward_mode)
-    return mode in (
+    return forward_batch.logical_forward_mode in (
         ForwardMode.EXTEND,
         ForwardMode.MIXED,
     )
@@ -280,11 +279,10 @@ class DualGemm:
         self,
         x,
         gate_up_proj: "MergedColumnParallelLinear",
-        choice: Optional[str] = None,
+        choice: str,
     ):
-        """``choice``: what select() returned for ``x``; selected here if omitted."""
-        if choice is None:
-            choice = self.select(x, gate_up_proj)
+        """``choice``: what select() returned for ``x`` ("prefill" or "mode"). Call
+        only when it is not None."""
         if choice == "prefill":
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
 
