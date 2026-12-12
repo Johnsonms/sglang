@@ -137,7 +137,9 @@ def _make_gemma3_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
 
 def _forward_mode(mode):
     """Publish a batch in ``mode``, as ModelRunner does for each forward."""
-    return get_forward().scoped(forward_batch=SimpleNamespace(forward_mode=mode))
+    return get_forward().scoped(
+        forward_batch=SimpleNamespace(forward_mode=mode, logical_forward_mode=mode)
+    )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
