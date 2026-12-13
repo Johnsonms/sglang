@@ -78,3 +78,23 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
+
+## Lines changed per copied file
+
+Counted with `diff` against the upstream file after the `sed` above.
+
+| File | Lines + / - |
+|---|---|
+| `interface.py` | 161 / 31 |
+| `flash_fwd_sm90.py` | 842 / 100 |
+| `flash_fwd.py` | 76 / 26 |
+| `config.py` | 64 / 7 |
+| `block_sparse_utils.py` | 35 / 2 |
+| `flash_fwd_mla_sm100.py` | 34 / 6 |
+| `pack_gqa.py` | 30 / 0 |
+| `utils.py` | 30 / 0 |
+| `flash_fwd_combine.py` | 9 / 2 |
+| `named_barrier.py` | 9 / 0 |
+| `block_info.py` | 7 / 0 |
+| `flash_fwd_sm100.py` | 3 / 0 |
+| `pyproject.toml` | 3 / 3 |
