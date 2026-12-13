@@ -114,7 +114,14 @@ def _mxfp8_fp32_out_direct(
     long calls (2 to 15 % on B200 at a work bound of 1M). Short calls write directly,
     long ones keep the BF16 kernel and the cast. The bound uses host-visible sizes
     only: Q tiles (at least one per sequence) times the KV capacity of a sequence.
+
+    Batch-invariant mode never writes directly: a row must get the same bits in a
+    short call and in a long one, and the two paths round differently.
     """
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    if batch_invariance.is_batch_invariant():
+        return False
     if page_table is not None:
         batch, kv_rows = page_table.shape[0], page_table.shape[1] * k.shape[1]
     elif k.dim() == 4:
