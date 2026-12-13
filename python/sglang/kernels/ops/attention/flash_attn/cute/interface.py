@@ -317,6 +317,12 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
     return replace(codegen, tile_m=0, q_stage=0) if isinstance(config, MlaFwdConfig) else codegen
 
 
+@lru_cache(maxsize=1024)
+def _fwd_key_config(config: FwdConfig) -> FwdConfig:
+    """fwd_codegen_config without the dynamic-varlen routing bit (see the forward compile key)."""
+    return replace(fwd_codegen_config(config), use_dynamic_varlen=False)
+
+
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
     """Resolve causal/local/window settings into canonical form.
 
@@ -1447,7 +1453,7 @@ def _flash_attn_fwd(
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
         # can differ).
-        replace(fwd_codegen_config(config), use_dynamic_varlen=False)
+        _fwd_key_config(config)
         if isinstance(config, FwdConfig)
         else fwd_codegen_config(config),
         dtype,
