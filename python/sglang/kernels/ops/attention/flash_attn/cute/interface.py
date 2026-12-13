@@ -1033,7 +1033,16 @@ def _flash_attn_fwd(
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
     out_torch_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
     # SGLang local change: QK MXFP8 also writes a caller's FP32 out (the accumulator is FP32).
-    out_fp32 = qk_blockscaled and out is not None and out.dtype == torch.float32
+    # Not native PV, and not in batch-invariant mode: a row would round differently here
+    # than in a call that writes BF16, so such an out is rejected below like any other
+    # dtype mismatch.
+    out_fp32 = (
+        qk_blockscaled
+        and not pv_blockscaled
+        and out is not None
+        and out.dtype == torch.float32
+        and not is_batch_invariant()
+    )
     if out_fp32:
         out_torch_dtype = torch.float32
     device = v.device
