@@ -1640,6 +1640,59 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
     return torch.cat(outs)
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="Requires an SM90 or SM100-family GPU",
+)
+@pytest.mark.parametrize(
+    "num_heads,num_kv_heads", [(16, 2), (4, 4)], ids=["hd128_gqa", "hd128"]
+)
+def test_batch_invariant_open_split_count_does_not_depend_on_the_batch(
+    num_heads, num_kv_heads
+):
+    """Batch-invariant mode with the split count left open (num_splits=0): one long
+    decode row must have the same bits alone, in a batch of 4 and in a batch of 64.
+    The automatic split count shrinks as the batch grows, so the mode must not use it."""
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    page_size, num_keys, head_dim = 128, 16384, 128
+    num_pages = num_keys // page_size
+    torch.manual_seed(0)
+    query = torch.randn(1, 1, num_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    keys, values = (
+        torch.randn(num_pages, page_size, num_kv_heads, head_dim, device="cuda").to(
+            torch.bfloat16
+        )
+        for _ in range(2)
+    )
+
+    def first_row(batch_size):
+        out = flash_attn_with_kvcache_v4(
+            q=query.repeat(batch_size, 1, 1, 1),
+            k_cache=keys.repeat(batch_size, 1, 1, 1),
+            v_cache=values.repeat(batch_size, 1, 1, 1),
+            page_table=torch.arange(
+                batch_size * num_pages, device="cuda", dtype=torch.int32
+            ).view(batch_size, num_pages),
+            cache_seqlens=torch.full(
+                (batch_size,), num_keys, device="cuda", dtype=torch.int32
+            ),
+            causal=True,
+            num_splits=0,
+        )
+        out = out[0] if isinstance(out, tuple) else out
+        return out[0].clone()
+
+    previous = batch_invariance.is_batch_invariant()
+    batch_invariance.set_batch_invariant(True)
+    try:
+        rows = {size: first_row(size) for size in (1, 4, 64)}
+    finally:
+        batch_invariance.set_batch_invariant(previous)
+    differing = [size for size, row in rows.items() if not torch.equal(row, rows[1])]
+    assert not differing, f"row differs from the single-row call at batch {differing}"
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
     "Requires Hopper",
