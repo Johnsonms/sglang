@@ -1125,3 +1125,20 @@ def order_after(x: Float32, dep: Float32, zero: cutlass.Int32, *, loc=None, ip=N
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
+
+
+# SGLang local change: used by the in-kernel MXFP8 V dequant (flash_fwd_sm100.load_V_dequant).
+@dsl_user_op
+def cvt_bf16x2_ue8m0x2(a: cutlass.Int16, *, loc=None, ip=None) -> cutlass.Int32:
+    """cvt.rn.bf16x2.ue8m0x2: two packed UE8M0 exponents to two packed BF16 (exact)."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [cutlass.Int16(a).ir_value(loc=loc, ip=ip)],
+            "cvt.rn.bf16x2.ue8m0x2 $0, $1;",
+            "=r,h",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )

@@ -528,6 +528,14 @@ class BlockScales(NamedTuple):
     # row per 32 head_dim elements, in place of the interleave_sf buffers. Required for varlen
     # or packed (PackGQA) Q and for a paged K; QK MXFP8 with head_dim 128 only.
     rowwise: bool = False
+    # SGLang local change: row-wise scales of an E4M3 V, v.shape[:-1] + (head_dim_v // 32,),
+    # one per key per 32 head_dim elements (not the per-32-keys scales of native PV above).
+    # The kernel dequantizes V to BF16 while loading it; PV stays BF16. Needs rowwise and a
+    # paged KV cache.
+    v_rowwise: torch.Tensor | None = None
+    # SGLang local change: with rowwise and a paged cache of page_size 128, k (and v_rowwise)
+    # may instead be contiguous (num_pages, heads_kv, 32, 4, 4): one interleaved 512-byte chunk
+    # per page and head (row r of a page at bytes 16 * (r % 32) + 4 * (r // 32)).
 
 
 def _check_shared_kv_scales(scales) -> None:
@@ -576,6 +584,13 @@ def _validate_tensorwise_scales(
             "scales.v (scales.k, if given, must be the same tensor)"
         )
     return TensorwiseScales(*(maybe_contiguous(t, align_bytes=4) for t in scales))
+
+
+def _sf_page_chunks(scales: "BlockScales", k: torch.Tensor, page_table) -> bool:
+    """SGLang local change: whether row-wise K / V scales come as per-page chunks."""
+    return (
+        scales.rowwise and page_table is not None and scales.k.ndim == 5 and k.shape[1] == 128
+    )
 
 
 def _validate_block_scales(
@@ -637,8 +652,14 @@ def _validate_block_scales(
             raise ValueError("v_bf16 must be BF16 with the same shape and device as V")
         layout_inputs += (gather_kv_indices,)
     rowwise = scales.rowwise
+    layout_inputs_all = layout_inputs
     if rowwise and (pv or q.shape[-1] != 128):
         raise NotImplementedError("Row-wise MXFP8 scales support QK MXFP8 with head_dim 128")
+    v_dequant = scales.v_rowwise is not None
+    if v_dequant and not (rowwise and layout_inputs[4] is not None and v.shape[-1] == 128):
+        raise NotImplementedError(
+            "Row-wise V scales need row-wise Q / K scales, a paged KV cache and head_dim_v 128"
+        )
     if rowwise:
         # Varlen Q / K and a paged K are served; block sparsity is not.
         layout_inputs = layout_inputs[-1:]
@@ -653,7 +674,7 @@ def _validate_block_scales(
         )
     if not rowwise and any(t.ndim != 4 for t in (q, k, v)):
         raise ValueError(f"{mode} requires Q/K/V in (batch, seqlen, heads, dim) layout")
-    v_dtype = torch.float8_e4m3fn if pv else torch.bfloat16
+    v_dtype = torch.float8_e4m3fn if pv or v_dequant else torch.bfloat16
     if q.dtype != torch.float8_e4m3fn or k.dtype != q.dtype or v.dtype != v_dtype:
         raise ValueError("Native MXFP8 PV requires e4m3 Q/K/V" if pv
                          else "QK MXFP8 requires e4m3 Q/K and bf16 V")
@@ -662,16 +683,30 @@ def _validate_block_scales(
     if requires_grad or (v_bf16 is not None and v_bf16.requires_grad):
         raise NotImplementedError(f"{mode} is forward-only")
     if rowwise:
-        for sf, x, name in ((scales.q, q, "scales.q"), (scales.k, k, "scales.k")):
+        kv_sf = [(scales.k, k, "scales.k")]
+        if v_dequant:
+            kv_sf.append((scales.v_rowwise, v, "scales.v_rowwise"))
+        page_chunks = _sf_page_chunks(scales, k, layout_inputs_all[4])
+        for sf, x, name in ((scales.q, q, "scales.q"), *kv_sf):
             if sf.dtype != torch.float8_e8m0fnu or sf.device != x.device:
                 raise ValueError(f"{name} must be UE8M0 on the same device as its operand")
-            if sf.shape != (*x.shape[:-1], x.shape[-1] // 32) or not sf.is_contiguous():
+            if page_chunks and x is not q:
+                if sf.shape != (k.shape[0], k.shape[2], 32, 4, 4) or not sf.is_contiguous():
+                    raise ValueError(
+                        f"{name} in page chunks must be contiguous with shape "
+                        f"{(k.shape[0], k.shape[2], 32, 4, 4)}, got {tuple(sf.shape)}"
+                    )
+                continue
+            if sf.shape != (*x.shape[:-1], x.shape[-1] // 32):
                 raise ValueError(
-                    f"Row-wise {name} must be contiguous with shape "
+                    f"Row-wise {name} must have shape "
                     f"{(*x.shape[:-1], x.shape[-1] // 32)}, got {tuple(sf.shape)}"
                 )
-            if sf.data_ptr() % 4 != 0:
-                raise ValueError(f"Row-wise {name} must be 4-byte aligned")
+            # A row's scales are read as one 4-byte word; rows may be strided (a pool view).
+            if sf.stride(-1) != 1 or sf.data_ptr() % 4 or any(st % 4 for st in sf.stride()[:-1]):
+                raise ValueError(
+                    f"Row-wise {name} needs contiguous, 4-byte aligned scales in each row"
+                )
         return scales
     # (scales, operand, name, MN extent, K extent); K is the scaled (reduction) axis.
     sf_layouts = [
@@ -851,6 +886,10 @@ def _flash_attn_fwd(
     v_bf16 = block_scales.v_bf16 if qk_blockscaled else None
     pv_normalizer = block_scales.pv_normalizer if qk_blockscaled else "rounded_p"
     sf_rowwise = qk_blockscaled and block_scales.rowwise
+    v_dequant = qk_blockscaled and block_scales.v_rowwise is not None
+    sf_kv_page_chunks = qk_blockscaled and _sf_page_chunks(block_scales, k, page_table)
+    if v_dequant:
+        sf_operands = (*sf_operands[:2], block_scales.v_rowwise)
     if cu_seqlens_k is None:
         if page_table is None:
             assert k is None or k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
@@ -1076,6 +1115,7 @@ def _flash_attn_fwd(
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
         mxfp8_rowwise=sf_rowwise,
+        mxfp8_v_dequant=v_dequant,
         pv_normalizer=PvNormalizer(pv_normalizer),
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
@@ -1466,7 +1506,7 @@ def _flash_attn_fwd(
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer,
-                        sf_rowwise)
+                        sf_rowwise, v_dequant, sf_kv_page_chunks)
 
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -1680,6 +1720,7 @@ def _flash_attn_fwd(
                     dict(
                         qk_blockscaled=True, pv_blockscaled=pv_blockscaled,
                         pv_normalizer=pv_normalizer, sf_rowwise=sf_rowwise,
+                        v_dequant=v_dequant, sf_kv_page_chunks=sf_kv_page_chunks,
                     )
                     if qk_blockscaled
                     else {}
@@ -1699,7 +1740,8 @@ def _flash_attn_fwd(
                     score_mod=score_mod,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
-                    paged_kv_non_tma=not use_swapab and page_size not in [None, config.tile_n],
+                    paged_kv_non_tma=not use_swapab
+                    and (page_size not in [None, config.tile_n] or v_dequant),
                     is_varlen_q=cu_seqlens_q is not None or seqused_q is not None,
                     q_subtile_factor=q_subtile_factor,
                     kv_subtile_factor=kv_subtile_factor,
