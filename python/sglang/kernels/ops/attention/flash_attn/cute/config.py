@@ -2324,12 +2324,12 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
 
     if inputs.mxfp8_path is not None and (
         config.tile_n != 128
-        or config.num_splits != 1
+        or (config.num_splits != 1 and inputs.mxfp8_path != "qk")
         or (config.pack_gqa and not inputs.mxfp8_rowwise)
     ):
         raise ValueError(
-            "MXFP8 forward requires 128 x 128 tiles, one split, and (unless the scales are "
-            "row-wise) no PackGQA"
+            "MXFP8 forward requires 128 x 128 tiles, one split (unless QK MXFP8), and (unless "
+            "the scales are row-wise) no PackGQA"
         )
     if (
         sm100_native_pv(inputs)

@@ -273,7 +273,7 @@ class FlashAttentionForwardSm100:
             assert head_dim in (64, 128) and head_dim_v in (None, 64, 128)
             assert not config.use_2cta_instrs
             assert sf_rowwise or not (config.pack_gqa or is_varlen_q or paged_kv_non_tma)
-            assert config.num_splits == 1
+            assert config.num_splits == 1 or not pv_blockscaled
             assert config.tile_m == 128 and config.tile_n == 128
             assert not config.use_s_ping_pong
         self.use_tma_KV = not paged_kv_non_tma
