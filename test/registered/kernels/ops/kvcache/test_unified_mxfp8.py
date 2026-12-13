@@ -381,22 +381,116 @@ def test_fa4_split_mxfp8_returns_lse(query_tokens, pack_gqa):
     torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=3e-3)
 
 
-def test_fa4_mxfp8_automatic_split_count_matches_bf16_reference():
-    """A long single-request decode with the split count left to the selector (0).
+def _repeat_request(mxfp8, kwargs, batch):
+    """The one-row request of a _paged_mxfp8_case, batch times, on the same pages."""
+    rows = dict(mxfp8, q=mxfp8["q"].expand(batch, -1, -1).contiguous())
+    rows["sfq"] = mxfp8["sfq"].expand(batch, -1, -1).contiguous()
+    batched = dict(
+        kwargs,
+        cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
+        seqused_k=kwargs["seqused_k"].expand(batch).contiguous(),
+        page_table=kwargs["page_table"].expand(batch, -1).contiguous(),
+    )
+    return rows, batched
 
-    Guards the selector's choice for MXFP8: it used to pin one split, and now splits a
-    long decode as it does for BF16. A split count handed to a kernel variant that
-    cannot split, or scale rows read at the offsets of the wrong split, shows up as a
-    difference from the BF16 kernel on the dequantized inputs.
+
+@pytest.fixture
+def selected_splits(monkeypatch):
+    """The split counts of the forward configs selected while the test runs."""
+    from sglang.kernels.ops.attention.flash_attn.cute import interface
+
+    counts, get_fwd_config = [], interface._get_fwd_config
+
+    def spy(**kwargs):
+        config, inputs = get_fwd_config(**kwargs)
+        counts.append(config.num_splits)
+        return config, inputs
+
+    monkeypatch.setattr(interface, "_get_fwd_config", spy)
+    return counts
+
+
+def test_fa4_mxfp8_automatic_split_count_splits_a_long_decode(selected_splits):
+    """One decode row over 16,375 keys with the split count left open (0) is split.
+
+    Guards the selector: MXFP8 was pinned to one split when its kernels could not
+    split; with the pin back, the selected count here is 1. The result is also checked
+    against the BF16 kernel on the dequantized inputs.
     """
     from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
 
     mxfp8, reference, kwargs = _paged_mxfp8_case(PS, (1,), [128 * PS - 9], True)
     kwargs.update(window_size=(-1, 0), num_splits=0)
     out = flash_attn_varlen_func(**mxfp8, **kwargs)
+    assert selected_splits[-1] > 1
     expected = flash_attn_varlen_func(**reference, **kwargs)
     assert not torch.isnan(out).any()
     torch.testing.assert_close(out.float(), expected.float(), atol=3e-3, rtol=3e-3)
+
+
+def test_fa4_mxfp8_batch_invariant_automatic_split_count_is_one(selected_splits):
+    """In batch-invariant mode an open split count (0) means one split at every batch size.
+
+    Guards the pin: the automatic count depends on the batch size (74 splits for this
+    row alone, 18 in a batch of 4, 1 in a batch of 64 on B200), and a row combined
+    from another number of splits has other bits (up to 2.4e-4 apart).
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    mxfp8, _, kwargs = _paged_mxfp8_case(PS, (1,), [128 * PS - 9], True)
+    kwargs.update(window_size=(-1, 0), num_splits=0)
+    previous = batch_invariance.is_batch_invariant()
+    batch_invariance.set_batch_invariant(True)
+    try:
+        rows = []
+        for batch in (1, 4, 64):
+            rows_in, batched = _repeat_request(mxfp8, kwargs, batch)
+            out = flash_attn_varlen_func(**rows_in, **batched)
+            assert selected_splits[-1] == 1
+            rows.append(out[0].clone())
+    finally:
+        batch_invariance.set_batch_invariant(previous)
+    assert torch.equal(rows[1], rows[0]) and torch.equal(rows[2], rows[0])
+
+
+def test_fa4_mxfp8_flat_q_scale_layout_same_bits():
+    """Q scales given as (tokens, 1, heads * 4) give the bits of the (tokens, heads, 4) layout.
+
+    Guards the wrapper's view of the scales into the layout of Q: passing a buffer of
+    the right rank through unchanged makes the kernel entry reject this layout
+    ("Row-wise scales.q must have shape ...").
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+
+    mxfp8, _, kwargs = _paged_mxfp8_case(PS, (5,), [3 * PS - 5], False)
+    kwargs.update(window_size=(-1, 0), num_splits=1)
+    expected = flash_attn_varlen_func(**mxfp8, **kwargs)
+    flat = dict(mxfp8, sfq=mxfp8["sfq"].reshape(5, 1, -1))
+    assert torch.equal(flash_attn_varlen_func(**flat, **kwargs), expected)
+
+
+def test_fa4_mxfp8_batch_invariant_kernel_entry_rejects_fp32_out(monkeypatch):
+    """The kernel entry itself refuses to write an FP32 out in batch-invariant mode.
+
+    Guards the entry below the wrapper: with the wrapper's own choice bypassed, a
+    direct FP32 write would give a row other bits than the BF16 kernel plus cast.
+    """
+    from sglang.kernels.ops.attention import flash_attention_v4
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    mxfp8, _, kwargs = _paged_mxfp8_case(PS, (1,), [3 * PS - 5], False)
+    kwargs.update(window_size=(-1, 0), num_splits=1)
+    monkeypatch.setattr(flash_attention_v4, "_mxfp8_fp32_out_direct", lambda *a: True)
+    previous = batch_invariance.is_batch_invariant()
+    batch_invariance.set_batch_invariant(True)
+    try:
+        with pytest.raises((AssertionError, ValueError)):
+            flash_attention_v4.flash_attn_varlen_func(
+                **mxfp8, **kwargs, out=torch.empty(1, 12, HD, device="cuda")
+            )
+    finally:
+        batch_invariance.set_batch_invariant(previous)
 
 
 def test_fa4_mxfp8_batch_invariant_fp32_out_same_bits_alone_and_batched():
@@ -413,14 +507,7 @@ def test_fa4_mxfp8_batch_invariant_fp32_out_same_bits_alone_and_batched():
     mxfp8, _, kwargs = _paged_mxfp8_case(PS, (1,), [3 * PS - 5], False)
     kwargs.update(window_size=(-1, 0), num_splits=1)
     batch = 200
-    batched = dict(
-        kwargs,
-        cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
-        seqused_k=kwargs["seqused_k"].expand(batch).contiguous(),
-        page_table=kwargs["page_table"].expand(batch, -1).contiguous(),
-    )
-    rows = dict(mxfp8, q=mxfp8["q"].expand(batch, -1, -1).contiguous())
-    rows["sfq"] = mxfp8["sfq"].expand(batch, -1, -1).contiguous()
+    rows, batched = _repeat_request(mxfp8, kwargs, batch)
     previous = batch_invariance.is_batch_invariant()
     batch_invariance.set_batch_invariant(True)
     try:
