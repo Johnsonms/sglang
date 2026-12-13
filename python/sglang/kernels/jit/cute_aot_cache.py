@@ -265,7 +265,10 @@ class JITPersistentCache(JITCache):
         self._try_export_to_storage(key, fn)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
-        # Use __contains__ to try populating in-memory cache with persistent storage
+        # An in-memory hit hashes the key once; a miss tries persistent storage first.
+        fn = self.cache.get(key)
+        if fn is not None:
+            return fn
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 
