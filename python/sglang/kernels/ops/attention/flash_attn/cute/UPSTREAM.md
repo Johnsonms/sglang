@@ -80,7 +80,7 @@ Test: `test_flash_attention_4_batch_invariance.py`.
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
+- `rel_bias` goes to the vendored forward's `rel_bias` keyword (local change above); pre-sheared bias raises `NotImplementedError`.
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
