@@ -401,6 +401,76 @@ def warp_reduce(
 
 
 @dsl_user_op
+def cp_async_4b(dst_smem: cute.Pointer, src_gmem: cute.Pointer, *, loc=None, ip=None) -> None:
+    """cp.async of 4 bytes, global to shared, without waiting (cp_async_commit_group / wait_group)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem.toint()).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(src_gmem.toint()).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 4;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def cp_async_16b(dst_smem: cute.Pointer, src_gmem: cute.Pointer, *, loc=None, ip=None) -> None:
+    """cp.async of 16 bytes (L2 only), global to shared, without waiting."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem.toint()).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(src_gmem.toint()).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def prmt_b32(a, b, sel, *, loc=None, ip=None) -> cutlass.Uint32:
+    """prmt.b32: bytes of the 8-byte {b, a} chosen by the 4 nibbles of sel."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(sel).ir_value(loc=loc, ip=ip),
+            ],
+            "prmt.b32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def u32_as_f32(x, *, loc=None, ip=None) -> Float32:
+    """The bits of x as a Float32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Uint32(x).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
 def smid(*, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(
