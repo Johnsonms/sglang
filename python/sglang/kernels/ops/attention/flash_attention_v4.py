@@ -26,6 +26,45 @@ def is_flash_attention_v4_available() -> bool:
     return _flash_attn_varlen_func is not None
 
 
+@lru_cache(maxsize=None)
+def _is_sm100_family(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+
+
+def _skip_split_metadata(
+    q: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    num_splits: int,
+) -> bool:
+    """Whether a split-KV decode call should run without per-sequence split metadata.
+
+    With more than one split the upstream standard SM100 forward first launches a
+    prepare-scheduler kernel that writes a split count per sequence. For one query
+    row per sequence that launch costs more than it saves (about 1.7 us of a 13 us
+    call at batch 1 on B200; batch 32 runs one split and is unaffected). Upstream's
+    disable_scheduler_metadata skips it: every sequence then uses the same split
+    count, so results can differ from the default by rounding when lengths differ.
+
+    The switch also rules out the SwapAB decode kernel, which is faster than either
+    form, so it is passed only where SwapAB cannot run anyway: Q is not FP16 / BF16
+    (an FP8 KV cache), or FLASH_ATTENTION_SM100_BACKEND=standard. Batch-invariant
+    mode, MLA (qv), prefill and single-split calls are left as they are.
+    """
+    if qv is not None or max_seqlen_q != 1 or num_splits == 1:
+        return False
+    if not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance, utils
+
+    if batch_invariance.is_batch_invariant():
+        return False
+    return (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or utils._get_sm100_backend_override() is False
+    )
+
+
 @cache
 def _rel_bias_score_mod(rel_extent: int, dense: bool) -> Callable:
     """score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
@@ -353,6 +392,9 @@ def flash_attn_varlen_func(
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
         scales=scales,
+        disable_scheduler_metadata=_skip_split_metadata(
+            q, qv, max_seqlen_q, num_splits
+        ),
         **out_kwargs,
     )
     # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
