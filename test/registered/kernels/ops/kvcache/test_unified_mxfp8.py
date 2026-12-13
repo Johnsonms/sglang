@@ -381,5 +381,41 @@ def test_fa4_split_mxfp8_returns_lse(query_tokens, pack_gqa):
     torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=3e-3)
 
 
+def test_fa4_mxfp8_batch_invariant_fp32_out_same_bits_alone_and_batched():
+    """In batch-invariant mode a decode row has the same bits alone and in a large batch.
+
+    Guards the choice between the two ways an FP32 out is written (by the kernel for
+    short calls, by a cast of the BF16 result for long ones): they round differently,
+    so a choice by call size gives the row of one request different bits in a batch
+    of 200 than alone.
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    mxfp8, _, kwargs = _paged_mxfp8_case(PS, (1,), [3 * PS - 5], False)
+    kwargs.update(window_size=(-1, 0), num_splits=1)
+    batch = 200
+    batched = dict(
+        kwargs,
+        cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
+        seqused_k=kwargs["seqused_k"].expand(batch).contiguous(),
+        page_table=kwargs["page_table"].expand(batch, -1).contiguous(),
+    )
+    rows = dict(mxfp8, q=mxfp8["q"].expand(batch, -1, -1).contiguous())
+    rows["sfq"] = mxfp8["sfq"].expand(batch, -1, -1).contiguous()
+    previous = batch_invariance.is_batch_invariant()
+    batch_invariance.set_batch_invariant(True)
+    try:
+        alone = flash_attn_varlen_func(
+            **mxfp8, **kwargs, out=torch.empty(1, 12, HD, device="cuda")
+        )
+        together = flash_attn_varlen_func(
+            **rows, **batched, out=torch.empty(batch, 12, HD, device="cuda")
+        )
+    finally:
+        batch_invariance.set_batch_invariant(previous)
+    assert torch.equal(together, alone.expand(batch, -1, -1))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
