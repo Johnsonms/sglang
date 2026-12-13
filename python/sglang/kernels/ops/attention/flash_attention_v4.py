@@ -99,6 +99,32 @@ def _mxfp8_block_scales(
     )
 
 
+# Work bound (Q tiles x KV rows per sequence) up to which the MXFP8 kernel writes an
+# FP32 out itself.
+_MXFP8_FP32_OUT_DIRECT_MAX_WORK = 1 << 16
+
+
+def _mxfp8_fp32_out_direct(
+    q: torch.Tensor, k: torch.Tensor, page_table: Optional[torch.Tensor]
+) -> bool:
+    """Whether the MXFP8 kernel should write the caller's FP32 out itself.
+
+    Writing FP32 directly saves the cast kernel (about 15 us per call on B200) and the
+    BF16 rounding, but its FP32 O staging takes the SMEM of one KV stage, which slows
+    long calls (2 to 15 % on B200 at a work bound of 1M). Short calls write directly,
+    long ones keep the BF16 kernel and the cast. The bound uses host-visible sizes
+    only: Q tiles (at least one per sequence) times the KV capacity of a sequence.
+    """
+    if page_table is not None:
+        batch, kv_rows = page_table.shape[0], page_table.shape[1] * k.shape[1]
+    elif k.dim() == 4:
+        batch, kv_rows = k.shape[0], k.shape[1]
+    else:
+        batch, kv_rows = 1, k.shape[0]
+    q_rows = q.shape[0] if q.dim() == 3 else q.shape[0] * q.shape[1]
+    return max(batch, q_rows // 128) * kv_rows <= _MXFP8_FP32_OUT_DIRECT_MAX_WORK
+
+
 # Whether a split-KV SM100 decode call runs without per-sequence split metadata. Passing
 # disable_scheduler_metadata rules SwapAB out, so it is passed only where SwapAB cannot run
 # anyway (FP8 Q, standard backend).
@@ -450,7 +476,11 @@ def flash_attn_varlen_func(
     if (
         out_kwargs
         and out.dtype != kernel_out_dtype
-        and not (block_scales is not None and out.dtype == torch.float32)
+        and not (
+            block_scales is not None
+            and out.dtype == torch.float32
+            and _mxfp8_fp32_out_direct(q, k, page_table)
+        )
     ):
         cast_out, out_kwargs = out, {}
     # Upstream's public flash_attn_varlen_func takes no out= and wraps the call in an
