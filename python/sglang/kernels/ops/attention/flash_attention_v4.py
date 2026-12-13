@@ -438,9 +438,13 @@ def flash_attn_varlen_func(
     # Upstream requires out to have the input dtype: an FP32 out for 16-bit inputs gets a
     # 16-bit kernel output cast into it afterwards.
     cast_out = None
-    # MXFP8 Q / K produce BF16 output.
+    # MXFP8 Q / K produce BF16 output, or write an FP32 out directly.
     kernel_out_dtype = torch.bfloat16 if block_scales is not None else v.dtype
-    if out_kwargs and out.dtype != kernel_out_dtype:
+    if (
+        out_kwargs
+        and out.dtype != kernel_out_dtype
+        and not (block_scales is not None and out.dtype == torch.float32)
+    ):
         cast_out, out_kwargs = out, {}
     # Upstream's public flash_attn_varlen_func takes no out= and wraps the call in an
     # autograd Function: call the forward directly until it takes out=.

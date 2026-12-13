@@ -178,6 +178,8 @@ class FwdHeuristicInputs(NamedTuple):
     # SGLang local change: E4M3 V dequantized by the load threads (row-wise V scales). K and
     # V then use the cp.async paged loader for every page size.
     mxfp8_v_dequant: bool = False
+    # SGLang local change: QK MXFP8 writes an FP32 output (sO as for SplitKV partials).
+    mxfp8_out_fp32: bool = False
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
 
@@ -1288,7 +1290,7 @@ def sm100_fwd_buffer_bytes(
     v_element_bytes = 2 if bf16_v else element_bytes
     is_split_kv = num_splits > 1
     # SplitKV stores fp32 partials; FP8 inputs produce bf16 output.
-    o_bytes = 4 if is_split_kv else 2
+    o_bytes = 4 if is_split_kv or inputs.mxfp8_out_fp32 else 2
     # hd256 SplitKV stages fp32 O in half-width chunks.
     epi_head_dim_v = 128 if is_split_kv and inputs.head_dim_v == 256 else inputs.head_dim_v_padded
     rows = q_stage * tile_m
@@ -1378,7 +1380,7 @@ def select_sm100_smem_layout(
             # Persistent hd256 2CTA separates Q/O to overlap the next Q load with O stores.
             # 1CTA aliases Q/O to preserve KV pipeline depth.
             or (head_dim_padded == 256 and not (is_persistent and use_2cta_instrs))
-            or (head_dim_v_padded >= 128 and num_splits > 1)
+            or (head_dim_v_padded >= 128 and (num_splits > 1 or inputs.mxfp8_out_fp32))
         )
     q, o, k, v = sm100_fwd_buffer_bytes(
         inputs,
