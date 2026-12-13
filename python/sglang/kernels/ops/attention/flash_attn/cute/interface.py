@@ -1714,6 +1714,8 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                # SGLang local change (B10): only the 2CTA kernel has mValue.
+                **({} if mla_1cta else {"mValue": None}),
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1810,6 +1812,10 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                # SGLang local change (B10): mValue, which only the 2CTA kernel has. A kernel
+                # loaded from the persistent JIT cache takes every parameter, so the default
+                # cannot be left out there; the 1CTA kernels have no such parameter.
+                *(() if mla_1cta else (None,)),
             )
         else:
             call_args = [
