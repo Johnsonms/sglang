@@ -997,6 +997,10 @@ def _flash_attn_fwd(
     if (is_fp8 or fp8_kv_dequant) and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
     out_torch_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
+    # SGLang local change: QK MXFP8 also writes a caller's FP32 out (the accumulator is FP32).
+    out_fp32 = qk_blockscaled and out is not None and out.dtype == torch.float32
+    if out_fp32:
+        out_torch_dtype = torch.float32
     device = v.device
     q_batch_seqlen_shape = (batch_size, seqlen_q) if cu_seqlens_q is None else (total_q,)
 
@@ -1118,6 +1122,7 @@ def _flash_attn_fwd(
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
         mxfp8_rowwise=sf_rowwise,
         mxfp8_v_dequant=v_dequant,
+        mxfp8_out_fp32=out_fp32,
         pv_normalizer=PvNormalizer(pv_normalizer),
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
@@ -1495,6 +1500,7 @@ def _flash_attn_fwd(
         disable_sparse_kv_bitmask,
         fa_logging.get_fa_log_level(),
         tensormap_workspace is not None,
+        out_fp32,
     )
 
     batch_invariant = is_batch_invariant()  # SGLang local change (B2)

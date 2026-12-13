@@ -437,9 +437,13 @@ def flash_attn_varlen_func(
     # kernel writes its own 16-bit output here and it is cast into out afterwards
     # (the FP32 precision of the old path is lost).
     cast_out = None
-    # MXFP8 Q / K produce BF16 output.
+    # MXFP8 Q / K produce BF16 output, or write an FP32 out directly.
     kernel_out_dtype = torch.bfloat16 if block_scales is not None else v.dtype
-    if out_kwargs and out.dtype != kernel_out_dtype:
+    if (
+        out_kwargs
+        and out.dtype != kernel_out_dtype
+        and not (block_scales is not None and out.dtype == torch.float32)
+    ):
         cast_out, out_kwargs = out, {}
     # The upstream public flash_attn_varlen_func has no out= (upstream PR 3224 is
     # open) and wraps the call in an autograd Function. SGLang is forward-only, so
