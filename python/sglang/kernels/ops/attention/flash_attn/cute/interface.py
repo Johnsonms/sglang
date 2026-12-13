@@ -224,7 +224,11 @@ def _get_fwd_inputs(
         requested_num_splits=None if num_splits < 1 else num_splits,
         disable_2cta=utils._get_disable_2cta_default(is_fwd=True),
         disable_s_ping_pong=utils._get_disable_s_ping_pong_default(),
-        requested_use_swapab=utils._get_sm100_backend_override() if read_sm100_backend else None,
+        # SGLang local change (B2): batch-invariant mode keeps one kernel for every query count
+        # (the SwapAB decode kernel rounds differently from the standard kernel).
+        requested_use_swapab=False if is_batch_invariant() else (
+            utils._get_sm100_backend_override() if read_sm100_backend else None
+        ),
     )
 
 
