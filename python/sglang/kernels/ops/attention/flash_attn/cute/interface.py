@@ -685,6 +685,7 @@ def _validate_block_scales(
     v_dtype = torch.float8_e4m3fn if pv or v_dequant else torch.bfloat16
     if q.dtype != torch.float8_e4m3fn or k.dtype != q.dtype or v.dtype != v_dtype:
         raise ValueError("Native MXFP8 PV requires e4m3 Q/K/V" if pv
+                         else "QK MXFP8 with row-wise V scales requires e4m3 Q/K/V" if v_dequant
                          else "QK MXFP8 requires e4m3 Q/K and bf16 V")
     if q.shape[-1] not in (64, 128) or v.shape[-1] not in (64, 128):
         raise NotImplementedError(f"{mode} supports head dimensions 64 and 128")
@@ -823,9 +824,11 @@ def _flash_attn_fwd(
         aux_tensors: Some score_mods will want to read from global aux_tensors. This is how we thread them through to the inner kernel.
         aux_scalars: Runtime scalar captures used by score_mod or mask_mod.
         scales: Dequantization scales of low-precision Q/K/V (see TensorwiseScales and
-            BlockScales). BlockScales give BF16 output and support only dense, unsplit,
-            forward-only attention. BlockScales.v selects native MXFP8 PV with e4m3 V, which
-            is also nonlocal and unmodified; causal native PV also needs BlockScales.v_bf16.
+            BlockScales). BlockScales are forward-only and give BF16 output (QK MXFP8 also
+            writes a caller's FP32 out). Interleaved scales need dense attention; row-wise
+            scales (BlockScales.rowwise) also serve varlen or packed Q and a paged K. QK MXFP8
+            may be split; BlockScales.v selects native MXFP8 PV with e4m3 V, which is unsplit,
+            nonlocal and unmodified, and causal native PV also needs BlockScales.v_bf16.
         config: Fully resolved forward config, or None for the default: an MlaFwdConfig with qv,
             else a FwdConfig.
     """
@@ -4143,8 +4146,8 @@ def flash_attn_func(
         - BlockScales(..., pv_normalizer="fp32"): native PV normalized by the FP32 sum of P
           (see BlockScales).
         Native MXFP8 PV does not support local or modified attention.
-        BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
-        attention.
+        BlockScales return BF16 output and optional FP32 LSE. This function takes dense
+        attention only; QK MXFP8 may be split (num_splits), native PV is unsplit.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
@@ -4318,7 +4321,8 @@ def flash_attn_varlen_func(
         selects one. The backward is unaffected.
     scales: dequantization scales of low-precision Q/K/V; TensorwiseScales for FP8, which is
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
-        support only dense attention, through flash_attn_func.
+        need row-wise scales here (BlockScales.rowwise: varlen or packed Q, paged K);
+        interleaved scales support only dense attention, through flash_attn_func.
     """
     if isinstance(scales, BlockScales) and not scales.rowwise:
         raise NotImplementedError(
