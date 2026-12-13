@@ -78,15 +78,6 @@ from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm90 import FlashAtt
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
 from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_sm100 import FlashAttentionBackwardSm100
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_sm120 import FlashAttentionBackwardSm120
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_postprocess import (
-    FlashAttentionBackwardPostprocess,
-    LearnableSinkBwdTensors,
-    DSinkReduceKernel,
-)
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_combine import FlashAttentionForwardCombine
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_mla_sm100 import FlashAttentionMLAForwardSm100
 from sglang.kernels.ops.attention.flash_attn.cute.prepare_scheduler import FlashPrepareScheduler, SchedulerMetadataTensorsTorch
@@ -94,10 +85,37 @@ from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import DynamicP
 from sglang.kernels.ops.attention.flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import FlashAttentionMLAForward1CtaKb64Sm100
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardSm100
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
-from sglang.kernels.ops.attention.flash_attn.cute.flash_bwd_mla_dk_sm100 import dKGemmKernel
+
+
+# SGLang local change: SGLang is forward-only, so the backward kernels are not vendored.
+# Their names resolve on first use; flash_bwd_preprocess stays for the PackGQA enum.
+class _LazyBackward:
+    def __init__(self, module, name):
+        self._module, self._name = module, name
+
+    def _resolve(self):
+        import importlib
+
+        return getattr(importlib.import_module(f"{__package__}.{self._module}"), self._name)
+
+    def __call__(self, *args, **kwargs):
+        return self._resolve()(*args, **kwargs)
+
+    def __getattr__(self, attr):
+        return getattr(self._resolve(), attr)
+
+
+FlashAttentionBackwardSm80 = _LazyBackward("flash_bwd", "FlashAttentionBackwardSm80")
+FlashAttentionBackwardSm90 = _LazyBackward("flash_bwd_sm90", "FlashAttentionBackwardSm90")
+FlashAttentionBackwardSm100 = _LazyBackward("flash_bwd_sm100", "FlashAttentionBackwardSm100")
+FlashAttentionBackwardSm120 = _LazyBackward("flash_bwd_sm120", "FlashAttentionBackwardSm120")
+FlashAttentionBackwardPostprocess = _LazyBackward("flash_bwd_postprocess", "FlashAttentionBackwardPostprocess")
+LearnableSinkBwdTensors = _LazyBackward("flash_bwd_postprocess", "LearnableSinkBwdTensors")
+DSinkReduceKernel = _LazyBackward("flash_bwd_postprocess", "DSinkReduceKernel")
+FlashAttentionSparseMLABackwardSm100 = _LazyBackward("flash_bwd_mla_sm100", "FlashAttentionSparseMLABackwardSm100")
+dQdQvGemmKernel = _LazyBackward("flash_bwd_mla_dq_dqv_sm100", "dQdQvGemmKernel")
+dQdQvGemmKernelH64 = _LazyBackward("flash_bwd_mla_dq_dqv_sm100_h64", "dQdQvGemmKernelH64")
+dKGemmKernel = _LazyBackward("flash_bwd_mla_dk_sm100", "dKGemmKernel")
 
 
 from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData

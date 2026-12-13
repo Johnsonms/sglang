@@ -11,12 +11,18 @@ https://github.com/Dao-AILab/flash-attention.
 
 ## What is copied
 
-51 of the 58 upstream `.py` files: the 29 that SGLang already had plus the 22 that
-`interface.py` needs for its imports to resolve (`config.py`, `compat.py`, the
-backward kernels, the decode and 1-CTA MLA kernels, `cache_utils.py`, ...).
-Not copied (nothing imports them): `autotune.py`, `bench_utils.py`, `benchmark.py`,
-`benchmark_flash_attention_fp8.py`, `blockscaled_utils.py`,
-`compute_block_sparsity.py`, `sm90_config_search.py`.
+40 of the 58 upstream `.py` files: the 29 that SGLang already had plus 11 that
+`interface.py` needs for its forward imports to resolve (`config.py`, `compat.py`,
+the decode and 1-CTA MLA kernels, `flash_bwd_preprocess.py` for the `PackGQA`
+enum, ...).
+Not copied because nothing imports them: `autotune.py`, `bench_utils.py`,
+`benchmark.py`, `benchmark_flash_attention_fp8.py`, `blockscaled_utils.py`,
+`compute_block_sparsity.py`, `sm90_config_search.py`, `cache_utils.py`.
+Not copied because SGLang is forward-only (see the lazy import in `interface.py`):
+`flash_bwd.py`, `flash_bwd_sm90.py`, `flash_bwd_sm100.py`, `flash_bwd_sm120.py`,
+`flash_bwd_postprocess.py`, `flash_bwd_mla_sm100.py`,
+`flash_bwd_mla_dq_dqv_sm100.py`, `flash_bwd_mla_dq_dqv_sm100_h64.py`,
+`flash_bwd_mla_dk_sm100.py`, `bwd_accum_tile.py`.
 `sm100_hd256_2cta_fmha_forward.py` is gone because upstream deleted it (hd256 is
 served by the generic SM100 forward).
 
@@ -32,7 +38,7 @@ difference is a local change and is listed below.
 ## SGLang-only files
 
 `shearing_bias.py`, `cu_blocks_kernels.py`, `batch_invariance.py`,
-`flash_fwd_sm100_bias_decode.py`.
+`flash_fwd_sm100_bias_decode.py`, `shear_bias_workspace.py`.
 
 ## Local changes to copied files
 
@@ -41,3 +47,5 @@ difference is a local change and is listed below.
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels must go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`), which SGLang's AOT packaging reads |
 | `flash_fwd_mla_sm100.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent | `flash_attn_gqa_512` (dLLM hd512 GQA with K != V); upstream has hd512 only with K = V |
 | `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | `BlockInfo.batch_invariant`, passed from `batch_invariance.is_batch_invariant()` to the generic SM100 forward and added to its compile key | Deterministic inference (`set_batch_invariant`): a row's bits must not depend on how many query rows share the pass. Not passed to the SwapAB decode kernel or the MLA kernels |
+| `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
+| `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
