@@ -84,16 +84,18 @@ def _mxfp8_block_scales(
     # The KV pools hand out K / V scales either per token, in the layout of the paged
     # K (a per-token buffer is viewed that way), or for 128-token pages as one
     # interleaved 512-byte chunk per page and head, (num_pages, heads, 32, 4, 4).
-    def kv_scales(sf, x):
-        if sf is None or (sf.dim() == 5 and page_table is not None):
+    def row_scales(sf, x, paged):
+        # Already in the operand's layout (what the pools hand out): pass it through.
+        if sf is None or sf.dim() == x.dim() or (paged and sf.dim() == 5):
             return sf
-        return sf.reshape(*x.shape[:-1], x.shape[-1] // 32)
+        return sf.reshape(*x.shape[:-1], blocks)
 
+    paged = page_table is not None
     return _BlockScales(
-        q=sfq.reshape(*q.shape[:-1], blocks),
-        k=kv_scales(sfk, k),
+        q=row_scales(sfq, q, False),
+        k=row_scales(sfk, k, paged),
         rowwise=True,
-        v_rowwise=kv_scales(sfv, v),
+        v_rowwise=row_scales(sfv, v, paged),
     )
 
 
@@ -399,7 +401,12 @@ def flash_attn_varlen_func(
     block_scales = None
     if sfq is not None or sfk is not None or sfv is not None:
         block_scales = _mxfp8_block_scales(
-            *(_maybe_contiguous(t) for t in (q, k, v, sfq, sfk, sfv)),
+            q,
+            k,
+            v,
+            _maybe_contiguous(sfq),
+            _maybe_contiguous(sfk),
+            _maybe_contiguous(sfv),
             cu_seqlens_q,
             cu_seqlens_k,
             seqused_q,
