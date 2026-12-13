@@ -315,7 +315,57 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
-    # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
+    if sfq is not None or sfk is not None or sfv is not None:
+        # MXFP8 block scales: the upstream forward covers dense, unpaged, unsplit calls
+        # only, so these calls run on the pre-beta43 wrapper and kernels, kept unchanged
+        # in flash_attention_v4_mxfp8_legacy.py and flash_attn/cute_legacy. That forward
+        # picks an open split count from the batch size; batch-invariant mode takes one.
+        from sglang.kernels.ops.attention.flash_attention_v4_mxfp8_legacy import (
+            flash_attn_varlen_func as _mxfp8_flash_attn_varlen_func,
+        )
+        from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+            is_batch_invariant,
+        )
+
+        if num_splits < 1 and qv is None and is_batch_invariant():
+            num_splits = 1
+        return _mxfp8_flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            qv=qv,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            sinks=sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
+    # The upstream forward has no sheared relative-bias path.
     if rel_bias is not None:
         # Apply the bias through score_mod / aux_tensors (same result up to rounding,
         # slower on long rows) until the forward has a relative-bias kernel.
@@ -330,12 +380,6 @@ def flash_attn_varlen_func(
             q=q, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q
         ):
             pack_gqa = None
-    if sfq is not None or sfk is not None or sfv is not None:
-        raise NotImplementedError(
-            "FA4: MXFP8 block scales (sfq/sfk/sfv) are not supported; upstream "
-            "BlockScales support only dense, unpaged, unsplit "
-            "flash_attn_func."
-        )
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
 
