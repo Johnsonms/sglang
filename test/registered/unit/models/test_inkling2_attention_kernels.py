@@ -417,12 +417,22 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
         lambda: SimpleNamespace(moe_ep_size=1, attn_tp_group=None),
     )
     monkeypatch.setattr(model, "all_reduce", lambda output, group, multicast: output)
+    # The backend metadata of this verify batch, for a layer that reads it.
+    metadata = SimpleNamespace(
+        swa_spec_metadata=None, max_seq_len_q=qlen, cache_seqlens_int32=seqused
+    )
+    monkeypatch.setattr(
+        model,
+        "get_attn_backend",
+        lambda: SimpleNamespace(forward_metadata=metadata),
+        raising=False,
+    )
     out = model.Inkling2Attention._forward(
         layer,
         gate,
         None,
         SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=batch),
-        attn=None,
+        attn=SimpleNamespace(sliding_window_size=window),
         attn_padded=padded_attention,
     )
 
