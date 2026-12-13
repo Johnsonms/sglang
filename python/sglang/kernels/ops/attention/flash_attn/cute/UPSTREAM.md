@@ -47,3 +47,4 @@ difference is a local change and is listed below.
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels must go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`), which SGLang's AOT packaging reads |
 | `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
 | `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
+| `flash_fwd_mla_sm100.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent | `flash_attn_gqa_512` (dLLM hd512 GQA with K != V); upstream has hd512 only with K = V |
