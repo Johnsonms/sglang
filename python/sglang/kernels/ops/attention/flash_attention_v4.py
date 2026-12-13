@@ -315,6 +315,57 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
+    # Relative-bias prefill / extend (more than one query row per sequence) runs on the
+    # frozen pre-sync kernels in flash_attn/cute_legacy, which keep the sheared-bias path
+    # (local re-attach, see UPSTREAM.md); decode stays on the synced forward below.
+    seqlen_q_rows = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
+    if rel_bias is not None and seqlen_q_rows != 1 and qv is None:
+        from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
+        )
+
+        legacy_kwargs = {
+            name: value
+            for name, value in (
+                ("q_descale", q_descale),
+                ("k_descale", k_descale),
+                ("v_descale", v_descale),
+                ("out", out),
+                ("rel_bias_prep_cache", rel_bias_prep_cache),
+            )
+            if value is not None
+        }
+        if rel_bias_presheared:
+            legacy_kwargs["rel_bias_presheared"] = True
+        result = _legacy_flash_attn_varlen_func(
+            q=_maybe_contiguous(q),
+            k=_maybe_contiguous(k),
+            v=_maybe_contiguous(v),
+            cu_seqlens_q=_maybe_contiguous(cu_seqlens_q),
+            cu_seqlens_k=_maybe_contiguous(cu_seqlens_k),
+            seqused_q=_maybe_contiguous(seqused_q),
+            seqused_k=_maybe_contiguous(seqused_k),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=_maybe_contiguous(page_table),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=(None, None) if window_size == (-1, -1) else window_size,
+            learnable_sink=sinks if learnable_sink is None else learnable_sink,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            mask_mod=mask_mod,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            return_lse=return_softmax_lse,
+            rel_bias=rel_bias,
+            **legacy_kwargs,
+        )
+        if return_softmax_lse or not isinstance(result, tuple):
+            return result
+        return result[0]
+
     # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
     if rel_bias is not None:
         # Apply the bias through score_mod / aux_tensors (same result up to rounding,

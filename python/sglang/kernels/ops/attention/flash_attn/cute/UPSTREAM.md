@@ -75,11 +75,23 @@ split pick a count that follows the batch); and scheduler metadata built by the 
 config, no `qv`) becomes one split in the mode, since the automatic count follows the batch.
 Test: `test_flash_attention_4_batch_invariance.py`.
 
+## Frozen pre-sync copy (`../cute_legacy`)
+
+`flash_attn/cute_legacy` is the vendored directory as it was before this sync (SGLang main
+bc7a52bfd9), unchanged except for the import path (`flash_attn.cute_legacy`) and one import of
+the shared `batch_invariance` state. It keeps the sheared relative-bias path (`shearing_bias.py`,
+`cu_blocks_kernels.py`, the bias load in `flash_fwd_sm100.py` / `flash_fwd_sm90.py`). The
+wrapper sends relative-bias calls with more than one query row per sequence there; nothing
+else uses it. It is not synced with upstream: delete it once the synced forward serves
+relative-bias prefill at the same speed.
+
 ## Changes outside the copied files
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
+- `rel_bias` with more than one query row per sequence (prefill, extend) goes to the frozen
+  copy above; decode `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias
+  outside the frozen copy raises `NotImplementedError`.
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
