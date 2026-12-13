@@ -69,6 +69,6 @@ batch; SGLang uses one split in deterministic mode). Test:
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` raises `NotImplementedError`.
+- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
