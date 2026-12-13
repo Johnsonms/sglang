@@ -209,5 +209,69 @@ def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
     torch.testing.assert_close(out.float(), reference.float(), atol=3e-3, rtol=3e-3)
 
 
+@pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("window", [-1, 127], ids=["full", "swa128"])
+@pytest.mark.parametrize("query_tokens", [(1,), (129,), (129, 5, 300)])
+def test_fa4_paged_mxfp8_qk_matches_bf16_reference(query_tokens, window, pack_gqa):
+    """Paged MXFP8 K, varlen MXFP8 Q, BF16 V: the kernel reads the per-token scales."""
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+    from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
+
+    torch.manual_seed(7)
+    kv_heads, group = 2, 8 if pack_gqa else 6
+    keys = [3 * PS, PS + 2, 8 * PS - 24][: len(query_tokens)]
+    pages = [-(-n // PS) for n in keys]
+    num_pages = sum(pages) + 2
+    order = torch.randperm(num_pages, device="cuda").int()
+    page_table = torch.zeros(len(keys), max(pages), dtype=torch.int32, device="cuda")
+    start = 0
+    for i, n in enumerate(pages):
+        page_table[i, :n] = order[start : start + n]
+        start += n
+    q = to_mxfp8(
+        torch.randn(
+            sum(query_tokens), kv_heads * group, HD, device="cuda", dtype=torch.bfloat16
+        )
+    )
+    k = to_mxfp8(
+        torch.randn(num_pages, PS, kv_heads, HD, device="cuda", dtype=torch.bfloat16)
+    )
+    v = torch.randn(num_pages, PS, kv_heads, HD, device="cuda", dtype=torch.bfloat16)
+
+    def dequantize(x):
+        scale = torch.exp2(x.scale.view(torch.uint8).float() - 127)
+        return (
+            x.data.view(torch.float8_e4m3fn).float()
+            * scale.repeat_interleave(32, dim=-1)
+        ).bfloat16()
+
+    kwargs = dict(
+        v=v,
+        cu_seqlens_q=torch.tensor(
+            [0, *torch.tensor(query_tokens).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device="cuda",
+        ),
+        seqused_k=torch.tensor(keys, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=max(query_tokens),
+        page_table=page_table,
+        causal=True,
+        window_size=(window, 0),
+        pack_gqa=pack_gqa,
+        num_splits=1,
+    )
+    out = flash_attn_varlen_func(
+        q=q.data,
+        k=k.data,
+        sfq=q.scale.view(torch.float8_e8m0fnu),
+        # A KV pool stores the scales per token.
+        sfk=k.scale.view(torch.float8_e8m0fnu).reshape(num_pages * PS, kv_heads, -1),
+        **kwargs,
+    )
+    reference = flash_attn_varlen_func(q=dequantize(q), k=dequantize(k), **kwargs)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out.float(), reference.float(), atol=3e-3, rtol=3e-3)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

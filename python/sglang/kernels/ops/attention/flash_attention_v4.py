@@ -55,7 +55,9 @@ def _interleave_block_scales(sf: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     return sf.contiguous().view(torch.float8_e8m0fnu)
 
 
-def _mxfp8_block_scales(q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, page_table):
+def _mxfp8_block_scales(
+    q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, seqused_q, page_table, pack_gqa
+):
     """BlockScales for MXFP8 Q / K (one UE8M0 scale per token per 32 head-dim elements)."""
     if sfq is None or sfk is None:
         raise ValueError("MXFP8 block scales need both sfq and sfk")
@@ -65,12 +67,25 @@ def _mxfp8_block_scales(q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, page
         raise NotImplementedError(
             "MXFP8 V with per-token head-dim scales (sfv) is not supported"
         )
-    if page_table is not None or cu_seqlens_q is not None or cu_seqlens_k is not None:
-        raise NotImplementedError(
-            "MXFP8 block scales support only dense, unpaged attention"
+    blocks = q.shape[-1] // 32
+    dense = (
+        page_table is None
+        and cu_seqlens_q is None
+        and cu_seqlens_k is None
+        and seqused_q is None
+        and q.dim() == 4
+    )
+    if dense and not pack_gqa:
+        # TMA-loaded interleaved chunks.
+        return _BlockScales(
+            q=_interleave_block_scales(sfq, q), k=_interleave_block_scales(sfk, k)
         )
+    # Varlen or packed Q, or a paged K: the kernel reads the per-token scales as stored.
+    # A KV pool keeps them per token; view them like the paged K.
     return _BlockScales(
-        q=_interleave_block_scales(sfq, q), k=_interleave_block_scales(sfk, k)
+        q=sfq.reshape(*q.shape[:-1], blocks),
+        k=sfk.reshape(*k.shape[:-1], blocks),
+        rowwise=True,
     )
 
 
@@ -373,7 +388,12 @@ def flash_attn_varlen_func(
     block_scales = None
     if sfq is not None or sfk is not None or sfv is not None:
         block_scales = _mxfp8_block_scales(
-            q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, page_table
+            *(_maybe_contiguous(t) for t in (q, k, v, sfq, sfk, sfv)),
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q,
+            page_table,
+            pack_gqa,
         )
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
