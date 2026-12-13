@@ -271,6 +271,13 @@ def flash_attn_varlen_func(
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
     out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
+    # TRIAL (fa4-v4.0.0.beta43 sync): the old vendored kernels could write an FP32
+    # out for 16-bit inputs. Upstream requires out to have the input dtype, so the
+    # kernel writes its own 16-bit output here and it is cast into out afterwards
+    # (the FP32 precision of the old path is lost).
+    cast_out = None
+    if out_kwargs and out.dtype != v.dtype:
+        cast_out, out_kwargs = out, {}
     # The upstream public flash_attn_varlen_func has no out= (upstream PR 3224 is
     # open) and wraps the call in an autograd Function. SGLang is forward-only, so
     # call the forward directly.
@@ -303,6 +310,9 @@ def flash_attn_varlen_func(
     )
     # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
     result = _unpad_mla_result(result[:2], mla_head_padding)
+    if cast_out is not None:
+        cast_out.copy_(result[0])
+        result = (cast_out, result[1])
 
     if return_softmax_lse:
         return result
