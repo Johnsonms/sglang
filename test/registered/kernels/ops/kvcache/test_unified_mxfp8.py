@@ -381,6 +381,24 @@ def test_fa4_split_mxfp8_returns_lse(query_tokens, pack_gqa):
     torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=3e-3)
 
 
+def test_fa4_mxfp8_automatic_split_count_matches_bf16_reference():
+    """A long single-request decode with the split count left to the selector (0).
+
+    Guards the selector's choice for MXFP8: it used to pin one split, and now splits a
+    long decode as it does for BF16. A split count handed to a kernel variant that
+    cannot split, or scale rows read at the offsets of the wrong split, shows up as a
+    difference from the BF16 kernel on the dequantized inputs.
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+
+    mxfp8, reference, kwargs = _paged_mxfp8_case(PS, (1,), [128 * PS - 9], True)
+    kwargs.update(window_size=(-1, 0), num_splits=0)
+    out = flash_attn_varlen_func(**mxfp8, **kwargs)
+    expected = flash_attn_varlen_func(**reference, **kwargs)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out.float(), expected.float(), atol=3e-3, rtol=3e-3)
+
+
 def test_fa4_mxfp8_batch_invariant_fp32_out_same_bits_alone_and_batched():
     """In batch-invariant mode a decode row has the same bits alone and in a large batch.
 
