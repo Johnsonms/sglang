@@ -61,11 +61,11 @@ def _mxfp8_block_scales(
     """BlockScales for MXFP8 Q / K (one UE8M0 scale per token per 32 head-dim elements)."""
     if sfq is None or sfk is None:
         raise ValueError("MXFP8 block scales need both sfq and sfk")
-    if sfv is not None:
-        # V is scaled per token along the head dimension. The kernel's block-scaled
-        # PV takes scales along the key axis, so it cannot read this format.
+    if sfv is not None and page_table is None:
+        # V is scaled per token along the head dimension; the kernel dequantizes it
+        # while loading, which is implemented for the paged KV cache only.
         raise NotImplementedError(
-            "MXFP8 V with per-token head-dim scales (sfv) is not supported"
+            "MXFP8 V with per-token head-dim scales (sfv) needs a paged KV cache"
         )
     blocks = q.shape[-1] // 32
     dense = (
@@ -81,11 +81,19 @@ def _mxfp8_block_scales(
             q=_interleave_block_scales(sfq, q), k=_interleave_block_scales(sfk, k)
         )
     # Varlen or packed Q, or a paged K: the kernel reads the per-token scales as stored.
-    # A KV pool keeps them per token; view them like the paged K.
+    # The KV pools hand out K / V scales either per token, in the layout of the paged
+    # K (a per-token buffer is viewed that way), or for 128-token pages as one
+    # interleaved 512-byte chunk per page and head, (num_pages, heads, 32, 4, 4).
+    def kv_scales(sf, x):
+        if sf is None or (sf.dim() == 5 and page_table is not None):
+            return sf
+        return sf.reshape(*x.shape[:-1], x.shape[-1] // 32)
+
     return _BlockScales(
         q=sfq.reshape(*q.shape[:-1], blocks),
-        k=sfk.reshape(*k.shape[:-1], blocks),
+        k=kv_scales(sfk, k),
         rowwise=True,
+        v_rowwise=kv_scales(sfv, v),
     )
 
 

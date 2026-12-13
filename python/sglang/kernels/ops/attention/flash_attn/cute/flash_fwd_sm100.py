@@ -239,6 +239,8 @@ class FlashAttentionForwardSm100:
         pv_blockscaled: bool = False,
         pv_normalizer: str = "rounded_p",
         sf_rowwise: bool = False,
+        v_dequant: bool = False,  # SGLang local change: see load_V_dequant
+        sf_kv_page_chunks: bool = False,  # SGLang local change: see __init__
         batch_invariant: bool = False,
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
@@ -255,6 +257,17 @@ class FlashAttentionForwardSm100:
         # scales into the chunk layout (load_sf_rows), which a TMA transfer cannot do; this is
         # what varlen or packed Q and a paged K need.
         self.sf_rowwise = sf_rowwise
+        # SGLang local change: E4M3 V with one UE8M0 scale per token per 32 head-dim elements
+        # (mSFV, row-wise like K's), dequantized to BF16 as it is loaded. PV stays BF16.
+        self.v_dequant = v_dequant
+        # SGLang local change: the row-wise K (and V) scales of a paged cache are stored as one
+        # 512-byte chunk per (page, head), (num_pages, h_k, 32, 4, 4): row r of a page at bytes
+        # 16 * (r % 32) + 4 * (r // 32). Requires page_size == 128.
+        self.sf_kv_page_chunks = sf_kv_page_chunks
+        assert not sf_kv_page_chunks or sf_rowwise
+        assert not v_dequant or (
+            sf_rowwise and paged_kv_non_tma and head_dim_v in (None, 128)
+        ), "V dequant needs row-wise scales, the cp.async paged loader, and head_dim_v 128"
         assert not sf_rowwise or (qk_blockscaled and not pv_blockscaled and head_dim == 128)
         if qk_blockscaled:
             assert head_dim in (64, 128) and head_dim_v in (None, 64, 128)
@@ -616,7 +629,8 @@ class FlashAttentionForwardSm100:
         # setup static attributes before smem/grid/tma computation
         self.q_dtype = mQ.element_type
         self.k_dtype = mK.element_type
-        self.v_dtype = mV.element_type
+        # With V dequant this is the BF16 type of V in SMEM and of the PV MMA, not of mV.
+        self.v_dtype = cutlass.BFloat16 if const_expr(self.v_dequant) else mV.element_type
         self.o_dtype = mO.element_type
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         Q_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
@@ -657,7 +671,26 @@ class FlashAttentionForwardSm100:
             if const_expr(self.sf_rowwise):
                 # The views of Q and K, with head_dim // 32 scales in place of head_dim.
                 mSFQ = cute.make_tensor(mSFQ.iterator, cute.select(mSFQ.layout, mode=Q_layout_transpose))
-                mSFK = cute.make_tensor(mSFK.iterator, cute.select(mSFK.layout, mode=KV_layout_transpose))
+                if const_expr(self.sf_kv_page_chunks):
+                    # The same (page_size, 4, h_k, num_pages) view, page_size as (32, 4).
+                    # (The caller checks page_size == 128; shapes are runtime values here.)
+                    assert mPageTable is not None
+                    sf_pages_layout = cute.make_layout(
+                        ((32, 4), 4, mK.shape[2], mK.shape[3]),
+                        stride=((16, 4), 1, SF_CHUNK_BYTES, SF_CHUNK_BYTES * mK.shape[2]),
+                    )
+                    mSFK = cute.make_tensor(mSFK.iterator, sf_pages_layout)
+                    if const_expr(self.v_dequant):
+                        mSFV = cute.make_tensor(mSFV.iterator, sf_pages_layout)
+                else:
+                    mSFK = cute.make_tensor(
+                        mSFK.iterator, cute.select(mSFK.layout, mode=KV_layout_transpose)
+                    )
+                    if const_expr(self.v_dequant):
+                        # (page_size, head_dim_v // 32, h_k, num_pages), like mSFK.
+                        mSFV = cute.make_tensor(
+                            mSFV.iterator, cute.select(mSFV.layout, mode=KV_layout_transpose)
+                        )
             else:
                 mSFQ = cute.make_tensor(mSFQ.iterator, cute.tile_to_shape(sf_atom, mQ.shape, (2, 1, 3, 4)))
                 mSFK = cute.make_tensor(mSFK.iterator, cute.tile_to_shape(sf_atom, mK.shape, (2, 1, 3, 4)))
@@ -2182,6 +2215,13 @@ class FlashAttentionForwardSm100:
                 tma_atom_SF=tma_atom_SFK, tXgSF=tKgSFK, tXsSF=tKsSFK,
                 load_sf_rows_fn=load_sfk_rows,
             )
+            load_v_dequant = None
+            if const_expr(self.v_dequant):
+                load_v_dequant = partial(
+                    self.load_V_dequant, mV_cur, mSFV[None, None, head_idx_kv, None],
+                    mPageTable[batch_idx, None], FastDivmodDivisorV2(mK.shape[0]), tidx,
+                    num_load_threads, seqlen.seqlen_k, paged_kv_manager,
+                )
             load_V = partial(
                 self.load_KV,
                 tma_atom_V,
@@ -2193,6 +2233,7 @@ class FlashAttentionForwardSm100:
                 K_or_V="V",
                 tma_desc_ptr=v_desc_ptr,
                 tma_atom_SF=tma_atom_SFV, tXgSF=tVgSFV, tXsSF=tVsSFV,
+                load_v_dequant_fn=load_v_dequant,
             )
 
             if const_expr(self.pv_causal_bf16):
@@ -4319,6 +4360,7 @@ class FlashAttentionForwardSm100:
         tXgSF: cute.Tensor | None = None,
         tXsSF: cute.Tensor | None = None,
         load_sf_rows_fn: Callable | None = None,
+        load_v_dequant_fn: Callable | None = None,
     ):
         assert K_or_V in ("K", "V", "V_bf16")
         stage, phase = producer_state.index, producer_state.phase
@@ -4360,7 +4402,11 @@ class FlashAttentionForwardSm100:
             sX_cur = sX[None, None, None, stage]
             if const_expr(self.uneven_kv_smem):
                 sX_cur = self.offset_kv_smem(sX_cur, stage, phase ^ 1)
-            paged_kv_manager.load_KV(block, sX_cur, K_or_V)
+            if const_expr(load_v_dequant_fn is not None):
+                # Plain stores; each thread's arrival below follows them.
+                load_v_dequant_fn(block, sX_cur)
+            else:
+                paged_kv_manager.load_KV(block, sX_cur, K_or_V)
             cute.arch.cp_async_commit_group()
             pipeline_kv.sync_object_full.arrive_cp_async_mbarrier(stage)
 
@@ -4404,6 +4450,72 @@ class FlashAttentionForwardSm100:
                         cute.recast_ptr(sf_ptr, dtype=Int32), cute.make_layout(1)
                     )[0]
                 sSF_words[tidx * 4 + i, stage] = word
+
+    @cute.jit
+    def load_V_dequant(
+        self,
+        mV: cute.Tensor,
+        mSFV: cute.Tensor,
+        page_table_row: cute.Tensor,
+        page_size_divmod: FastDivmodDivisorV2,
+        tidx: Int32,
+        num_threads: int,
+        seqlen_k: Int32,
+        paged_kv_manager: PagedKVManager,
+        block: Int32,
+        sV: cute.Tensor,
+    ):
+        """SGLang local change: load one block of paged E4M3 V as BF16 into a V stage.
+
+        mV is (head_dim_v, page_size, num_pages) and mSFV (page_size, head_dim_v // 32,
+        num_pages) for one KV head: V[token, d] is scaled by 2^(mSFV[token, d // 32] - 127).
+        A block-scaled PV MMA scales along the keys, not along head_dim, so it cannot apply
+        these scales; the load threads apply them instead, each to whole key rows (global
+        load, convert, shared store). Keys at or past seqlen_k are stored as zero.
+        """
+        vec = 16
+        assert self.n_block_size % num_threads == 0 and self.head_dim_v_padded % 32 == 0
+        sV_rows = paged_kv_manager._flatten_smem_sm100(sV, "V")  # (keys, head_dim_v)
+        raw = cute.make_rmem_tensor(vec, mV.element_type)
+        val = cute.make_rmem_tensor(vec, cutlass.BFloat16)
+        scale = cute.make_rmem_tensor(vec, cutlass.BFloat16)
+        # Explicit aliases: (two packed UE8M0 scales) x 2 in, (two packed BF16) x 2 out.
+        sf_word = cute.make_rmem_tensor(1, Int32)
+        sf_halves = cute.make_tensor(
+            cute.recast_ptr(sf_word.iterator, dtype=cutlass.Int16), cute.make_layout(2)
+        )
+        scale_words = cute.make_rmem_tensor(2, Int32)
+        scales_bf16 = cute.make_tensor(
+            cute.recast_ptr(scale_words.iterator, dtype=cutlass.BFloat16), cute.make_layout(4)
+        )
+        for i in cutlass.range_constexpr(self.n_block_size // num_threads):
+            row = tidx + i * num_threads
+            token = block * self.n_block_size + row
+            if token < seqlen_k:
+                page, page_offset = resolve_paged_token(page_table_row, token, page_size_divmod)
+                sf_word[0] = cute.make_tensor(
+                    cute.recast_ptr(
+                        utils.elem_pointer(mSFV, (page_offset, 0, page)), dtype=Int32
+                    ),
+                    cute.make_layout(1),
+                )[0]
+                for j in cutlass.range_constexpr(2):
+                    scale_words[j] = utils.cvt_bf16x2_ue8m0x2(sf_halves[j])
+                v_row = utils.elem_pointer(mV, (0, page_offset, page)).toint()
+                for c in cutlass.range_constexpr(self.head_dim_v_padded // vec):
+                    v_ptr = cute.make_ptr(
+                        mV.element_type, v_row + c * vec, cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    cute.autovec_copy(cute.make_tensor(v_ptr, cute.make_layout(vec)), raw)
+                    val.store(raw.load().to(Float32).to(cutlass.BFloat16))
+                    scale.fill(scales_bf16[c * vec // 32])
+                    val.store(val.load() * scale.load())
+                    for e in cutlass.range_constexpr(vec):
+                        sV_rows[row, c * vec + e] = val[e]
+            else:
+                for d in cutlass.range_constexpr(self.head_dim_v_padded):
+                    sV_rows[row, d] = cutlass.BFloat16(0.0)
 
     @cute.jit
     def sm_stats_commit(

@@ -175,6 +175,9 @@ class FwdHeuristicInputs(NamedTuple):
     # MXFP8 scales stored per row (the shape of Q / K with head_dim // 32 scales) instead of
     # interleaved chunks: the layout that PackGQA, varlen Q and a paged K can use.
     mxfp8_rowwise: bool = False
+    # SGLang local change: E4M3 V dequantized by the load threads (row-wise V scales). K and
+    # V then use the cp.async paged loader for every page size.
+    mxfp8_v_dequant: bool = False
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
 
@@ -642,7 +645,7 @@ def select_sm100_registers(
     inputs: FwdHeuristicInputs, *, tile_n: int, q_stage: int, use_2cta_instrs: bool
 ) -> Sm100Registers:
     head_dim_padded = inputs.head_dim_padded
-    paged_kv_non_tma = inputs.page_size not in (None, tile_n)
+    paged_kv_non_tma = inputs.page_size not in (None, tile_n) or inputs.mxfp8_v_dequant
     key = (
         use_2cta_instrs,
         inputs.causal,
@@ -1082,6 +1085,7 @@ def can_use_clc(
     """Whether the SM100 kernel honors CLC for this layout."""
     return (
         inputs.page_size in (None, tile_n)
+        and not inputs.mxfp8_v_dequant
         # The CLC grid is (m blocks, heads, batch * splits), without the folding of the
         # nonpersistent grid.
         and (inputs.num_heads_kv if inputs.pack_gqa else inputs.num_heads) <= CUDA_MAX_GRID_DIM_YZ
@@ -2343,7 +2347,9 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if inputs.head_dim != inputs.head_dim_v and config.tile_n != 64:
             raise ValueError("Diff-head SplitKV requires tile_n=64")
 
-    paged_kv_non_tma = inputs.page_size not in (None, config.tile_n)
+    paged_kv_non_tma = (
+        inputs.page_size not in (None, config.tile_n) or inputs.mxfp8_v_dequant
+    )
     if paged_kv_non_tma and (inputs.head_dim % 16 != 0 or inputs.head_dim_v % 16 != 0):
         raise ValueError("Non-TMA paged KV requires head dimensions divisible by 16")
     if config.use_clc_scheduler and not can_use_clc(
