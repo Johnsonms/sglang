@@ -54,6 +54,20 @@ def _skip_split_metadata(
     )
 
 
+def _rel_bias_decode_packs(
+    q: torch.Tensor, cu_seqlens_q: Optional[torch.Tensor], max_seqlen_q: Optional[int]
+) -> bool:
+    """Callers pin pack_gqa=False for the sheared-bias kernel (group must divide 128);
+    the score_mod path has no such limit, so SM100 decode can run SwapAB."""
+    seqlen_q = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
+    if seqlen_q != 1 or not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    # Batch-invariant mode keeps one kernel for every batch size, and SwapAB is not it.
+    return not batch_invariance.is_batch_invariant()
+
+
 @cache
 def _rel_bias_score_mod(rel_extent: int, dense: bool) -> Callable:
     """score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
@@ -313,6 +327,8 @@ def flash_attn_varlen_func(
             )
         score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
         aux_tensors = [rel_bias]
+        if pack_gqa is False and _rel_bias_decode_packs(q, cu_seqlens_q, max_seqlen_q):
+            pack_gqa = None
     if sfq is not None or sfk is not None or sfv is not None:
         raise NotImplementedError(
             "FA4: MXFP8 block scales (sfq/sfk/sfv) are not supported; upstream "
