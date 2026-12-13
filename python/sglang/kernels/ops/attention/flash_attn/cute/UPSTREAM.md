@@ -39,3 +39,4 @@ difference is a local change and is listed below.
 | File | Change | Why |
 |---|---|---|
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels must go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`), which SGLang's AOT packaging reads |
+| `flash_fwd_mla_sm100.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent | `flash_attn_gqa_512` (dLLM hd512 GQA with K != V); upstream has hd512 only with K = V |
