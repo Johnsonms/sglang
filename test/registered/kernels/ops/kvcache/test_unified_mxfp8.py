@@ -172,8 +172,13 @@ def test_fa4_matches_mxfp8_and_bf16_references(
 
 @pytest.mark.parametrize("window", [-1, 127], ids=["full", "swa128"])
 @pytest.mark.parametrize("query_tokens", [1, 129])
-def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
-    """Dense MXFP8 Q / K with BF16 V: per-token scales reach the block-scaled QK kernel."""
+@pytest.mark.parametrize("num_splits", [1, 4], ids=["unsplit", "split4"])
+def test_fa4_dense_mxfp8_qk_matches_bf16_reference(num_splits, query_tokens, window):
+    """Dense MXFP8 Q / K with BF16 V: per-token scales reach the block-scaled QK kernel.
+
+    The split ids guard the interleaved scale chunks following the K blocks of each
+    split: a wrong chunk index gives a result far outside the tolerance.
+    """
     from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
     from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
 
@@ -181,7 +186,12 @@ def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
     batch, keys, kv_heads, group = 2, 3 * PS, 2, 6
     q = to_mxfp8(
         torch.randn(
-            batch, query_tokens, kv_heads * group, HD, device="cuda", dtype=torch.bfloat16
+            batch,
+            query_tokens,
+            kv_heads * group,
+            HD,
+            device="cuda",
+            dtype=torch.bfloat16,
         )
     )
     k = to_mxfp8(
@@ -196,7 +206,9 @@ def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
             * scale.repeat_interleave(32, dim=-1)
         ).bfloat16()
 
-    kwargs = dict(causal=True, window_size=(window, 0), pack_gqa=False, num_splits=1)
+    kwargs = dict(
+        causal=True, window_size=(window, 0), pack_gqa=False, num_splits=num_splits
+    )
     out = flash_attn_varlen_func(
         q=q.data,
         k=k.data,
@@ -274,6 +286,99 @@ def test_fa4_paged_mxfp8_qk_matches_bf16_reference(
     reference = flash_attn_varlen_func(q=dequantize(q), k=dequantize(k), **kwargs)
     assert not torch.isnan(out).any()
     torch.testing.assert_close(out.float(), reference.float(), atol=3e-3, rtol=3e-3)
+
+
+def _paged_mxfp8_case(page_size, query_tokens, keys, pack_gqa):
+    """MXFP8 Q / K / V of a paged cache with shuffled pages, and the dequantized copies."""
+    from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
+
+    torch.manual_seed(7)
+    kv_heads, group = 2, 8 if pack_gqa else 6
+    pages = [-(-n // page_size) for n in keys]
+    num_pages = sum(pages) + 2
+    order = torch.randperm(num_pages, device="cuda").int()
+    page_table = torch.zeros(len(keys), max(pages), dtype=torch.int32, device="cuda")
+    start = 0
+    for i, n in enumerate(pages):
+        page_table[i, :n] = order[start : start + n]
+        start += n
+
+    def randn(*shape):
+        return torch.randn(*shape, HD, device="cuda", dtype=torch.bfloat16)
+
+    q = to_mxfp8(randn(sum(query_tokens), kv_heads * group))
+    k, v = (to_mxfp8(randn(num_pages, page_size, kv_heads)) for _ in range(2))
+
+    def dequantize(x):
+        scale = torch.exp2(x.scale.view(torch.uint8).float() - 127)
+        return (
+            x.data.view(torch.float8_e4m3fn).float()
+            * scale.repeat_interleave(32, dim=-1)
+        ).bfloat16()
+
+    def scales(x):
+        return x.scale.view(torch.float8_e8m0fnu).reshape(*x.data.shape[:-1], -1)
+
+    kwargs = dict(
+        cu_seqlens_q=torch.tensor(
+            [0, *torch.tensor(query_tokens).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device="cuda",
+        ),
+        seqused_k=torch.tensor(keys, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=max(query_tokens),
+        page_table=page_table,
+        causal=True,
+        pack_gqa=pack_gqa,
+    )
+    mxfp8 = dict(
+        q=q.data, k=k.data, v=v.data, sfq=scales(q), sfk=scales(k), sfv=scales(v)
+    )
+    reference = dict(q=dequantize(q), k=dequantize(k), v=dequantize(v))
+    return mxfp8, reference, kwargs
+
+
+@pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("num_splits", [1, 4], ids=["unsplit", "split4"])
+def test_fa4_page16_mxfp8_qkv_matches_bf16_reference(num_splits, pack_gqa):
+    """MXFP8 Q / K / V attended through 16-token pages (the page-128 ids never do this).
+
+    Guards the page and offset lookup of the scale rows and of the V rows the kernel
+    dequantizes: with pages shorter than a KV block one block spans eight pages, and a
+    lookup per block instead of per token reads seven of them from the wrong page.
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+
+    mxfp8, reference, kwargs = _paged_mxfp8_case(
+        16, (129, 5, 300), [3 * PS, PS + 2, 8 * PS - 24], pack_gqa
+    )
+    kwargs.update(window_size=(-1, 0), num_splits=num_splits)
+    out = flash_attn_varlen_func(**mxfp8, **kwargs)
+    expected = flash_attn_varlen_func(**reference, **kwargs)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out.float(), expected.float(), atol=3e-3, rtol=3e-3)
+
+
+@pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("query_tokens", [(1, 1, 1), (129, 5, 300)])
+def test_fa4_split_mxfp8_returns_lse(query_tokens, pack_gqa):
+    """Split MXFP8 Q / K / V attention returns the log-sum-exp of the whole key range.
+
+    Guards the LSE of the split path, which the combine kernel writes from the partial
+    LSEs: a missing or per-split LSE differs from the BF16 kernel's by far more than
+    the tolerance (the splits cover different keys).
+    """
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+
+    mxfp8, reference, kwargs = _paged_mxfp8_case(
+        PS, query_tokens, [3 * PS, PS + 2, 8 * PS - 24], pack_gqa
+    )
+    kwargs.update(window_size=(-1, 0), num_splits=4, return_softmax_lse=True)
+    out, lse = flash_attn_varlen_func(**mxfp8, **kwargs)
+    expected, expected_lse = flash_attn_varlen_func(**reference, **kwargs)
+    assert torch.isfinite(lse).all()
+    torch.testing.assert_close(out.float(), expected.float(), atol=3e-3, rtol=3e-3)
+    torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=3e-3)
 
 
 if __name__ == "__main__":
