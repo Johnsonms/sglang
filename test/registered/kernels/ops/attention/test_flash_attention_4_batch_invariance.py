@@ -1,11 +1,12 @@
 """Deterministic inference needs FA4's batch-invariant mode: the bits of a query
 row depend on that row and its keys only, not on the pass that computes it.
 
-The last query row of one request is computed in eight passes through
+The last query row of one request is computed in several passes through
 flash_attn_with_kvcache (paged KV, causal, one split, as the FA backend calls it
 under deterministic inference): alone as a decode step, alone inside longer
-query chunks up to a full prefill, and batched with other requests. All eight
-must agree bit for bit.
+query chunks up to a full prefill, and batched with other requests, up to decode
+batches that need more than one wave of SMs. All passes must agree bit for bit.
+The MLA case (qv) does the same through the absorbed-MLA kernels.
 """
 
 import sys
@@ -36,9 +37,10 @@ def batch_invariant_mode():
     batch_invariance.set_batch_invariant(previous)
 
 
-def _last_rows(requests, keys, values, queries, window):
+def _last_rows(requests, keys, values, queries, window, query_values=None):
     """requests: (request index, number of trailing query rows). Returns the
-    output of each request's last query row."""
+    output of each request's last query row. A request index may repeat; the
+    repeats get their own pages."""
     from sglang.kernels.ops.attention.flash_attention_v4 import (
         flash_attn_with_kvcache,
     )
@@ -69,10 +71,40 @@ def _last_rows(requests, keys, values, queries, window):
         causal=True,
         window_size=window,
         num_splits=1,
+        **(
+            {}
+            if query_values is None
+            else {"qv": torch.cat([query_values[r][-num_q:] for r, num_q in requests])}
+        ),
     )
     torch.cuda.synchronize()
     return {
         r: out[cu_seqlens_q[i + 1] - 1].clone() for i, (r, _) in enumerate(requests)
+    }
+
+
+def _passes(target):
+    a, b, c = [i for i in range(len(LENGTHS)) if i != target]
+
+    def decode_batch(size):
+        # One row each; the target sits in the middle of the batch.
+        others = [(r, 1) for r in (a, b, c)] * (size // 3 + 1)
+        return others[: size // 2] + [(target, 1)] + others[size // 2 : size - 1]
+
+    return {
+        "alone_1": [(target, 1)],
+        "alone_2": [(target, 2)],
+        "alone_37": [(target, 37)],
+        "alone_300": [(target, 300)],
+        "alone_full": [(target, LENGTHS[target])],
+        "batch_all_1": [(a, 1), (target, 1), (b, 1), (c, 1)],
+        "batch_mixed_1": [(a, 100), (target, 1), (b, 129), (c, 1)],
+        "batch_mixed_300": [(a, 1), (target, 300), (b, 129), (c, 64)],
+        # Decode batches above one wave of SMs: the default config changes kernel
+        # there (hd256 at 2 * batch * tiles > num_sms, MLA at 2 * batch > num_sms).
+        "decode_batch_24": decode_batch(24),
+        "decode_batch_80": decode_batch(80),
+        "decode_batch_200": decode_batch(200),
     }
 
 
@@ -95,20 +127,35 @@ def test_last_row_bits_do_not_depend_on_the_pass(
     keys = [rand(length, num_kv_heads) for length in LENGTHS]
     values = [rand(length, num_kv_heads) for length in LENGTHS]
     queries = [rand(length, num_heads) for length in LENGTHS]
-    a, b, c = [i for i in range(len(LENGTHS)) if i != target]
-    passes = {
-        "alone_1": [(target, 1)],
-        "alone_2": [(target, 2)],
-        "alone_37": [(target, 37)],
-        "alone_300": [(target, 300)],
-        "alone_full": [(target, LENGTHS[target])],
-        "batch_all_1": [(a, 1), (target, 1), (b, 1), (c, 1)],
-        "batch_mixed_1": [(a, 100), (target, 1), (b, 129), (c, 1)],
-        "batch_mixed_300": [(a, 1), (target, 300), (b, 129), (c, 64)],
-    }
     rows = {
         name: _last_rows(requests, keys, values, queries, window)[target]
-        for name, requests in passes.items()
+        for name, requests in _passes(target).items()
+    }
+    differing = [
+        name for name, row in rows.items() if not torch.equal(row, rows["alone_1"])
+    ]
+    assert not differing, f"rows differ from the single-row decode pass: {differing}"
+
+
+@pytest.mark.parametrize("target", [0, 1], ids=["len4097", "len1500"])
+def test_mla_last_row_bits_do_not_depend_on_the_pass(batch_invariant_mode, target):
+    """Absorbed MLA: rope q / k head_dim 64, latent qv / v head_dim 512, one KV head."""
+    torch.manual_seed(0)
+    device = "cuda"
+    num_heads = 16
+
+    def rand(length, heads, head_dim):
+        return torch.randn(length, heads, head_dim, device=device, dtype=torch.bfloat16)
+
+    keys = [rand(length, 1, 64) for length in LENGTHS]
+    values = [rand(length, 1, 512) for length in LENGTHS]
+    queries = [rand(length, num_heads, 64) for length in LENGTHS]
+    query_values = [rand(length, num_heads, 512) for length in LENGTHS]
+    rows = {
+        name: _last_rows(requests, keys, values, queries, (-1, -1), query_values)[
+            target
+        ]
+        for name, requests in _passes(target).items()
     }
     differing = [
         name for name, row in rows.items() if not torch.equal(row, rows["alone_1"])
