@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
     make_image_mask_mod,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+    TensorwiseScales,
     _flash_attn_fwd,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.testing import (
@@ -1677,7 +1678,7 @@ class TestFlashAttention4SM90(CustomTestCase):
                 inputs = _gemma4_fp8_kv_inputs(
                     lengths, q_len, page_size, seed=q_len, dim=dim
                 )
-                out, _ = _flash_attn_fwd(
+                out, *_ = _flash_attn_fwd(
                     inputs["q"],
                     inputs["k"],
                     inputs["v"],
@@ -1688,8 +1689,9 @@ class TestFlashAttention4SM90(CustomTestCase):
                     softmax_scale=1.0,
                     causal=True,
                     window_size_left=window,
-                    k_descale=inputs["k_descale"],
-                    v_descale=inputs["v_descale"],
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
                     num_splits=splits,
                     intra_wg_overlap=overlap,
                 )
