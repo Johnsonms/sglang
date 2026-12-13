@@ -69,6 +69,47 @@ def _rel_bias_decode_packs(
     return not batch_invariance.is_batch_invariant()
 
 
+@lru_cache(maxsize=None)
+def _is_sm90(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
+
+
+# The old sheared-bias kernel asserts a 128 x 128 tile (SM90: 96 < head_dim <= 128; SM100:
+# head_dim == head_dim_v), an extent that is a multiple of 128, and with packed GQA
+# (the default for a group above 1) a group that divides 128.
+def _legacy_rel_bias_ok(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_bias: torch.Tensor,
+    rel_bias_presheared: bool,
+    causal: bool,
+    window_size: Tuple[Optional[int], Optional[int]],
+    pack_gqa: Optional[bool],
+) -> bool:
+    if q.device.type != "cuda":
+        return False
+    major = torch.cuda.get_device_capability(q.device)[0]
+    head_dim = q.shape[-1]
+    group = q.shape[-2] // k.shape[-2]
+    extent = rel_bias.shape[-1] - (256 if rel_bias_presheared else 0)
+    left, right = window_size
+    windowed = left is not None and left >= 0
+    return (
+        major in (9, 10, 11)
+        and extent > 0
+        and extent % 128 == 0
+        and head_dim == v.shape[-1]
+        and (major != 9 or 96 < head_dim <= 128)
+        and (pack_gqa is False or group == 1 or 128 % group == 0)
+        and (
+            causal
+            or not windowed
+            or (right is not None and right >= 0 and left + right + 1 == extent)
+        )
+    )
+
+
 # score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
 # rel_bias is (total_q, heads, rel_extent) with cu_seqlens_q, or
 # (batch, seqlen_q, heads, rel_extent) when dense.
@@ -315,7 +356,83 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
-    # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
+    # MXFP8 block scales, and rel_bias calls the old sheared-bias kernel takes (prefill /
+    # extend; on SM90 decode too) run on the frozen pre-beta43 copy; see cute/UPSTREAM.md.
+    has_block_scales = sfq is not None or sfk is not None or sfv is not None
+    legacy_rel_bias = False
+    if rel_bias is not None:
+        rows = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
+        # SM90 decode too: there the synced forward has no SwapAB and the score_mod is slower.
+        if has_block_scales or (qv is None and (rows != 1 or _is_sm90(q.device))):
+            legacy_rel_bias = _legacy_rel_bias_ok(
+                q=q,
+                k=k,
+                v=v,
+                rel_bias=rel_bias,
+                rel_bias_presheared=rel_bias_presheared,
+                causal=causal,
+                window_size=window_size,
+                pack_gqa=pack_gqa,
+            )
+        # With block scales and more than one query row the sheared bias stage overflows
+        # shared memory (launch fails on SM103, main included): use score_mod there.
+        if has_block_scales and (rows != 1 or not legacy_rel_bias):
+            if rel_bias_presheared or score_mod is not None or aux_tensors:
+                raise NotImplementedError(
+                    "FA4: MXFP8 block scales with pre-sheared rel_bias, or with rel_bias "
+                    "and score_mod / aux_tensors, are not supported."
+                )
+            score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
+            aux_tensors = [rel_bias]
+            rel_bias = None
+    if has_block_scales or legacy_rel_bias:
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
+        )
+        from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+            is_batch_invariant,
+        )
+
+        # The old forward's open split count follows the batch size.
+        if num_splits < 1 and qv is None and is_batch_invariant():
+            num_splits = 1
+        return _legacy_flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            qv=qv,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            sinks=sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
+    # Every other rel_bias call: the bias as a score_mod on the beta43 forward.
     if rel_bias is not None:
         # Apply the bias through score_mod / aux_tensors (same result up to rounding,
         # slower on long rows) until the forward has a relative-bias kernel.
@@ -330,12 +447,6 @@ def flash_attn_varlen_func(
             q=q, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q
         ):
             pack_gqa = None
-    if sfq is not None or sfk is not None or sfv is not None:
-        raise NotImplementedError(
-            "FA4: MXFP8 block scales (sfq/sfk/sfv) are not supported; upstream "
-            "BlockScales support only dense, unpaged, unsplit "
-            "flash_attn_func."
-        )
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
 

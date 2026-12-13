@@ -40,7 +40,8 @@ below; any difference not listed there is a mistake.
 `batch_invariance.py`, `flash_fwd_sm100_bias_decode.py`.
 
 Removed with the copy: `shearing_bias.py` and `cu_blocks_kernels.py`, the sheared-bias path of the
-old `interface.py`. Nothing imports them after the copy.
+old `interface.py`. Nothing in this directory imports them; they remain, unchanged, in the frozen
+pre-sync copy below.
 
 ## Local changes to copied files
 
@@ -75,12 +76,52 @@ split pick a count that follows the batch); and scheduler metadata built by the 
 config, no `qv`) becomes one split in the mode, since the automatic count follows the batch.
 Test: `test_flash_attention_4_batch_invariance.py`.
 
+## Frozen pre-sync copy (`../cute_legacy`, `../../flash_attention_v4_legacy.py`)
+
+`flash_attn/cute_legacy` (33 files) is this directory as it was before the sync, SGLang main
+f1509bb953 (bc7a52bfd9 has the same attention code); `flash_attention_v4_legacy.py` is main's
+wrapper. Both are unchanged except for the import paths (`flash_attn.cute_legacy`,
+`flash_attention_v4_legacy`); the copy imports `batch_invariance` from this directory, so the mode
+is shared. The copy is never synced with upstream and keeps main's kernels: the MXFP8
+block-scaled forward and the sheared relative-bias path (`shearing_bias.py`,
+`cu_blocks_kernels.py`, the bias stage in `flash_fwd_sm100.py` / `flash_fwd_sm90.py`). The only
+edits allowed in it are those a new CuTe DSL version needs to import and compile it.
+
+Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any beta43 handling.
+"Rows" is `max_seqlen_q` with `cu_seqlens_q`, else `q.shape[1]`; `max_seqlen_q=None` counts as
+more than one. "The sheared kernel takes it" (`_legacy_rel_bias_ok`): SM90 with
+96 < head_dim <= 128, or SM100 / SM110; head_dim == head_dim_v; extent (less 256 if pre-sheared)
+a positive multiple of 128; causal, or a window of exactly the extent; `pack_gqa=False` or a GQA
+group that divides 128 (`pack_gqa` unset packs every group above 1).
+
+1. Any of `sfq / sfk / sfv`: the call goes to the copy. A `rel_bias` goes with it as the sheared
+   bias when rows == 1 and the sheared kernel takes it; otherwise as a `score_mod` on the copy's
+   block-scaled forward, since with block scales and more than one row the sheared bias stage
+   overflows shared memory (the launch fails on SM103, on main too). Pre-sheared bias, or
+   `rel_bias` with `score_mod` / `aux_tensors`, then raises `NotImplementedError`.
+2. `rel_bias`, no `qv`, rows != 1 (prefill / extend), or any rows on SM90: the copy, when the
+   sheared kernel takes it. SM100 / SM110 decode stays on this directory's forward (SwapAB,
+   faster than main); SM90 has no SwapAB, so its decode keeps main's kernel.
+3. Everything else, and `rel_bias` calls the sheared kernel does not take, runs on this
+   directory's forward (`rel_bias` as a `score_mod`).
+
+On that route an open split count (`num_splits < 1`, no `qv`) becomes one split in
+batch-invariant mode, as it does here. On the SM100 family prefill / extend and decode of the
+same sequence run on two kernel families; `test_flash_attention_4_legacy_route.py` checks that
+the decode row matches the all-prefill row within the FP32 tolerance.
+
+Remove the copy, the legacy wrapper and the rule when both hold: block scales are served by this
+directory's forward at main's speed (the MXFP8 V rewrite), and relative-bias prefill is served by
+it at main's speed (the staged bias band in upstream FA4, or an equivalent).
+
 ## Changes outside the copied files
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
-- MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
+- Calls with MXFP8 block scales, relative-bias prefill / extend the old kernel takes, and on
+  SM90 relative-bias decode, go to the frozen pre-sync copy (rule above).
+- Every other `rel_bias` call is served through `score_mod` / `aux_tensors`; pre-sheared bias
+  outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
 - Relative-bias decode on the SM100 family leaves `pack_gqa` to FA4 instead of the callers'
