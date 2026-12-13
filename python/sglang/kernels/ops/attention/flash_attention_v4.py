@@ -112,6 +112,29 @@ def _legacy_rel_bias_ok(
     )
 
 
+# Measured on SM100 / SM103 (main too): with block scales, an unsplit float32 out and a
+# bias tile of 64+ packed rows the sheared kernel needs 250880 > 232448 bytes of smem.
+def _sheared_scales_overflow(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    out: Optional[torch.Tensor],
+    rows: object,
+    pack_gqa: Optional[bool],
+    num_splits: int,
+) -> bool:
+    if out is None or out.dtype != torch.float32 or num_splits > 1:
+        return False
+    if torch.cuda.get_device_capability(q.device)[0] not in (10, 11):
+        return False
+    # A CUDA-tensor or absent row count is not read on the host.
+    if rows is None or torch.is_tensor(rows):
+        return True
+    group = q.shape[-2] // k.shape[-2]
+    packed_rows = rows * group if pack_gqa is not False else rows
+    # The copy's bias tile is packed_rows rounded up to 8 (capped at 128).
+    return packed_rows > 56
+
+
 def _check_rel_bias_as_score_mod(
     rel_bias_presheared: bool,
     score_mod: Optional[Callable],
@@ -399,9 +422,12 @@ def flash_attn_varlen_func(
                 window_size=window_size,
                 pack_gqa=pack_gqa,
             )
-        # With block scales, rows near or above one tile overflow shared memory in the sheared
-        # bias stage (launch fails on SM100 / SM103, main included): score_mod past one row.
-        if has_block_scales and (not one_row or not legacy_rel_bias):
+        if has_block_scales and (
+            not legacy_rel_bias
+            or _sheared_scales_overflow(
+                q=q, k=k, out=out, rows=rows, pack_gqa=pack_gqa, num_splits=num_splits
+            )
+        ):
             _check_rel_bias_as_score_mod(rel_bias_presheared, score_mod, aux_tensors, softcap)
             score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
             aux_tensors = [rel_bias]

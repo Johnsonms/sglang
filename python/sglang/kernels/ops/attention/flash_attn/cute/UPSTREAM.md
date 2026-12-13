@@ -96,20 +96,24 @@ a positive multiple of 128; causal, or a window of exactly the extent; `pack_gqa
 group that divides 128 (`pack_gqa` unset packs every group above 1).
 
 1. Any of `sfq / sfk / sfv`: the call goes to the copy. A `rel_bias` goes with it as the sheared
-   bias when rows == 1 and the sheared kernel takes it; otherwise as a `score_mod` on the copy's
-   block-scaled forward. With block scales, rows near or above one tile overflow shared memory
-   in the sheared bias stage (129 and 2048 rows fail to launch on SM100 and SM103, main
-   included; 2 rows launch), so every call with more than one row takes the `score_mod`.
+   bias (main's route) when the sheared kernel takes it, except where that kernel cannot launch:
+   on SM100 / SM110 with a float32 `out`, `num_splits <= 1` and more than 56 packed rows (rows
+   times the GQA group unless `pack_gqa=False`; a CUDA-tensor or absent row count counts as more)
+   the bias tile reaches 64 rows and the kernel needs 250880 > 232448 bytes of shared memory
+   (main included; measured on SM100 and SM103, SM110 assumed alike; `_sheared_scales_overflow`).
+   There, and where the sheared kernel does not take it, the `rel_bias` is a `score_mod` on the
+   copy's block-scaled forward. A 16-bit `out` or none (the served path) always takes the sheared bias.
 2. `rel_bias`, no `qv`, rows != 1 (prefill / extend), or any rows on SM90: the copy, when the
    sheared kernel takes it. SM100 / SM110 decode stays on this directory's forward (SwapAB,
    faster than main); SM90 has no SwapAB, so its decode keeps main's kernel.
 3. Everything else, and `rel_bias` calls the sheared kernel does not take, runs on this
    directory's forward (`rel_bias` as a `score_mod`).
 
-Wherever `rel_bias` becomes a `score_mod` (rule 1 past one row, rule 3), pre-sheared bias or
+Only where `rel_bias` becomes a `score_mod` (rule 1's exception, rule 3), pre-sheared bias or
 `rel_bias` with `score_mod` / `aux_tensors` raises `NotImplementedError`, `rel_bias` with
-`softcap` raises `ValueError`, and `rel_bias_prep_cache` is unused. `rel_bias` with `qv` (MLA)
-raises `ValueError` on every route. On the SM100 family, `rel_bias` decode leaves `pack_gqa` to
+`softcap` raises `ValueError`, and `rel_bias_prep_cache` is unused; the sheared copy runs
+`rel_bias` with `softcap` as main does. `rel_bias` with `qv` (MLA) raises `ValueError` on every
+route. On the SM100 family, `rel_bias` decode leaves `pack_gqa` to
 FA4 (see below) on major 10 only; SM110 decode keeps the callers' `pack_gqa`.
 
 On that route an open split count (`num_splits < 1`, no `qv`) becomes one split in

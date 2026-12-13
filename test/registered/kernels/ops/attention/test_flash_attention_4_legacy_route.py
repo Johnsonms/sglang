@@ -85,11 +85,13 @@ def _kwargs(q_lens, k_lens, page_table, num_splits=1):
     )
 
 
-def _call(q, k, v, kwargs, rel_bias, window_left, pack_gqa=False, **extra):
+def _call(
+    q, k, v, kwargs, rel_bias, window_left, pack_gqa=False, out_dtype=torch.float32, **extra
+):
     from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
 
-    # As the Inkling2 layers call it: FP32 output, LSE returned, pack_gqa pinned.
-    out = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+    # As the Inkling2 layers call it: LSE returned, pack_gqa pinned.
+    out = torch.empty(q.shape, dtype=out_dtype, device=q.device)
     out, lse = flash_attn_with_kvcache(
         q, k, v,
         window_size=(window_left, 0) if window_left is not None else (-1, -1),
@@ -268,8 +270,8 @@ def test_block_scales_with_rel_bias_keep_the_scales(
     routes, q_lens, k_lens, rel_extent, pack_gqa, route
 ):
     """MXFP8 Q / K / V with rel_bias: the scales reach the frozen copy and the result
-    matches the dequantized FP32 reference. Rows > 1 take the bias as a score_mod (the
-    sheared stage does not fit beside the block scales); decode keeps main's sheared path."""
+    matches the dequantized FP32 reference. With an FP32 out, 129 rows take the bias as a
+    score_mod (main's sheared stage overflows shared memory); decode keeps it sheared."""
     heads = HEADS if pack_gqa is False else 4 * KV_HEADS
     scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs(q_lens, k_lens, rel_extent, heads=heads)
     kwargs = _kwargs(q_lens, k_lens, page_table)
@@ -281,6 +283,55 @@ def test_block_scales_with_rel_bias_keep_the_scales(
     ref_out, ref_lse = _reference(q, k, v, kwargs, rel_bias, None)
     assert (out - ref_out).abs().max().item() < 3e-2
     assert (lse - ref_lse).abs().max().item() < 1e-2
+
+@needs_sm100
+def test_served_mxfp8_prefill_keeps_main_sheared_route(routes):
+    """The served MXFP8 prefill shape (16384 rows, 8 heads over 2 KV heads, BF16 out, causal
+    window of the extent) keeps main's sheared bias with the block scales."""
+    rows, extent = 16384, 1024
+    scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs(
+        (rows,), (rows,), extent, heads=8, kv_heads=2
+    )
+    kwargs = _kwargs((rows,), (rows,), page_table, num_splits=0)
+    out, lse = _call(
+        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, extent - 1, pack_gqa=None,
+        out_dtype=torch.bfloat16, sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"],
+    )
+    assert routes == ["legacy+scales+sheared"]
+    # Reference for the last 256 query rows against every key.
+    tail = 256
+    tail_kwargs = dict(kwargs, cu_seqlens_q=kwargs["cu_seqlens_q"].new_tensor([0, tail]))
+    ref_out, ref_lse = _reference(q[-tail:], k, v, tail_kwargs, rel_bias[-tail:], extent - 1)
+    assert (out[-tail:].float() - ref_out).abs().max().item() < 3e-2
+    assert (lse[:, -tail:] - ref_lse).abs().max().item() < 1e-2
+
+
+@needs_sm100
+@pytest.mark.parametrize(
+    "rows, num_splits, route",
+    [
+        (14, 1, "legacy+scales+sheared"),
+        (15, 1, "legacy+scales+score_mod"),
+        (129, 2, "legacy+scales+sheared"),
+    ],
+    ids=["packed56", "packed60", "split"],
+)
+def test_block_scales_rel_bias_fp32_out_boundary(routes, rows, num_splits, route):
+    """With block scales and an unsplit FP32 out, main's sheared kernel launches up to 56
+    packed query rows (bias tile 56) and overflows shared memory from 57 (tile 64) on SM100
+    and SM103; split partials fit. The route follows that limit and each result is correct."""
+    heads = 4 * KV_HEADS
+    scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs((rows,), (rows + 300,), 1024, heads=heads)
+    kwargs = _kwargs((rows,), (rows + 300,), page_table, num_splits=num_splits)
+    out, lse = _call(
+        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None, pack_gqa=None,
+        sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"],
+    )
+    assert routes == [route]
+    ref_out, ref_lse = _reference(q, k, v, kwargs, rel_bias, None)
+    assert (out - ref_out).abs().max().item() < 3e-2
+    assert (lse - ref_lse).abs().max().item() < 1e-2
+
 
 @pytest.mark.parametrize(
     "case", ["synced_prefill", "synced_decode", "block_scales_prefill"]
