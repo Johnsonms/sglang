@@ -55,7 +55,7 @@ old `interface.py`. Nothing imports them after the copy.
 | `block_sparse_utils.py` | Mask-only block lists (no full-block list) in the SM90 sparse forward | Upstream needs a full-block list |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
 | `flash_fwd_sm90.py`, `config.py`, `interface.py` | SM90 head_dim 512 (two MMA warpgroups along N, 64x64 tile, one K/V stage); automatic split count with a conservative decode policy | Upstream SM90 stops at head_dim 256 and keeps one split |
-| `flash_fwd_sm100.py`, `flash_fwd_sm90.py`, `interface.py`, `config.py`, `utils.py` | `rel_bias` keyword of `_flash_attn_fwd`: an additive relative-position bias served as a score_mod with `score_mod_window`; the SM100 / SM110 forward stages the band through shared memory one K/V block ahead (16-bit varlen bias, extent % 8 == 0, more than one query per sequence) and adds it directly; `score_mod_window` on the SM100 and SM90 forwards (SM90: the local per-split block range and FP8-folded softmax scale); not set when a causal attention window already lies inside the bias extent | Relative-bias prefill (Inkling) at about main's sheared speed without the old sheared kernel. Upstream counterpart: Johnsonms/flash-attention `kopt/fa4-up-relbias-band-sm100-1214` (score_mod window + staged band), not proposed upstream yet; delete when upstream has it |
+| `flash_fwd_sm100.py`, `flash_fwd_sm90.py`, `interface.py`, `config.py`, `utils.py` | `rel_bias` keyword of `_flash_attn_fwd`: an additive relative-position bias served as a score_mod with `score_mod_window`; the SM100 / SM110 forward stages the band through shared memory one K/V block ahead (BF16 varlen bias, extent % 8 == 0, max_seqlen_q above one, tile_n 128, room for 2 K/V stages; the SMEM validator counts the band) and adds it directly; `score_mod_window` on the SM100 and SM90 forwards (SM90: the local per-split block range and FP8-folded softmax scale); not set when a causal attention window already lies inside the bias extent | Relative-bias prefill (Inkling) at about main's sheared speed without the old sheared kernel. Upstream counterpart: Johnsonms/flash-attention `kopt/fa4-up-relbias-band-sm100-1214` (score_mod window + staged band), not proposed upstream yet; delete when upstream has it |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `named_barrier.py`, `utils.py`, `interface.py` | SM90 FP8 e4m3 K/V with FP16 / BF16 Q at head_dim 256 / 512: tiles staged in FP8 and cast to FP16 in the kernel | Upstream needs one dtype for q, k, v; SM90 has no FP8 MMA path here |
 
 ### Batch-invariant mode
@@ -100,10 +100,10 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 
 | File | Lines + / - |
 |---|---|
-| `interface.py` | 290 / 31 |
+| `interface.py` | 293 / 31 |
 | `flash_fwd_sm90.py` | 892 / 103 |
 | `flash_fwd.py` | 76 / 26 |
-| `config.py` | 67 / 9 |
+| `config.py` | 91 / 15 |
 | `block_sparse_utils.py` | 34 / 2 |
 | `flash_fwd_mla_sm100.py` | 34 / 6 |
 | `pack_gqa.py` | 30 / 0 |
@@ -111,5 +111,5 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 | `flash_fwd_combine.py` | 9 / 2 |
 | `named_barrier.py` | 9 / 0 |
 | `block_info.py` | 6 / 0 |
-| `flash_fwd_sm100.py` | 278 / 13 |
+| `flash_fwd_sm100.py` | 233 / 13 |
 | `pyproject.toml` | 3 / 3 |

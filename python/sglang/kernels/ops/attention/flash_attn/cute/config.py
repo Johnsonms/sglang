@@ -1397,7 +1397,14 @@ def select_sm100_smem_layout(
     return overlap_sO_sQ, kv_stage
 
 
-def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
+def sm100_staged_band_bytes(config: FwdConfig) -> int:
+    """SMEM of the forward's staged rel_bias band: 4 softmax warps x 32 rows x tile_n BF16 per Q stage."""
+    return config.q_stage * 4 * 32 * config.tile_n * 2
+
+
+def sm100_fwd_smem_bytes(
+    config: FwdConfig, inputs: FwdHeuristicInputs, staged_band: bool = False
+) -> int:
     """Dynamic SMEM bytes of FlashAttentionForwardSm100's SharedStorage for config."""
     q_stage, kv_stage = config.q_stage, config.kv_stage
     s_p_o_stage = 2 if config.use_s_ping_pong else q_stage
@@ -1457,6 +1464,8 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
         for ones in sm100_pv_ones_bytes(inputs, q_stage=q_stage):
             total = round_up(total, SM100_PV_ONES_ALIGN_BYTES) + ones
         total = round_up(total, align)
+    if staged_band:  # sRelBias, the last SharedStorage field, 128-byte aligned
+        total = round_up(round_up(total, 128) + sm100_staged_band_bytes(config), align)
     return total
 
 
@@ -2183,8 +2192,13 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
 
 
 @lru_cache(maxsize=1024)
-def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
-    """Reject known unsupported or silently normalized config combinations."""
+def validate_fwd_config(
+    config: FwdConfig, inputs: FwdHeuristicInputs, staged_band: bool = False
+) -> None:
+    """Reject known unsupported or silently normalized config combinations.
+
+    staged_band: the SM100 forward also holds the staged rel_bias band (tile_n 128 only).
+    """
     if config.pack_gqa and inputs.sparse_mask_per_head:
         raise ValueError("PackGQA requires head-broadcast sparse masks")
     if inputs.pack_gqa is not None and inputs.pack_gqa != config.pack_gqa:
@@ -2383,11 +2397,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         num_splits=config.num_splits,
     ):
         raise ValueError("2CTA instructions are not supported for this forward problem")
-    validate_sm100_smem_layout(config, inputs)
+    validate_sm100_smem_layout(config, inputs, staged_band=staged_band)
     validate_registers(config, inputs)
 
 
-def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
+def validate_sm100_smem_layout(
+    config: FwdConfig, inputs: FwdHeuristicInputs, staged_band: bool = False
+) -> None:
     """Reject SM100 forward SMEM layouts the kernel cannot pipeline or launch."""
     # K and V share the stage pipeline: with two Q stages the MMA warp waits for K_{i+1}
     # before releasing V_i, and one stage would serialize every load behind its MMA.
@@ -2408,7 +2424,9 @@ def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) ->
         raise ValueError(
             f"1CTA head-dim 192/128 with kv_stage=3 needs tile_n divisible by 32, got {config.tile_n}"
         )
-    smem_bytes = sm100_fwd_smem_bytes(config, inputs)
+    if staged_band and config.tile_n != 128:
+        raise ValueError(f"The staged rel_bias band needs tile_n 128, got {config.tile_n}")
+    smem_bytes = sm100_fwd_smem_bytes(config, inputs, staged_band=staged_band)
     capacity = sm100_smem_capacity(inputs.device_arch)
     if smem_bytes > capacity:
         raise ValueError(
