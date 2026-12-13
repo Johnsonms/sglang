@@ -95,14 +95,19 @@ Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any
 a positive multiple of 128; causal, or a window of exactly the extent; `pack_gqa=False` or a GQA
 group that divides 128 (`pack_gqa` unset packs every group above 1).
 
-1. Any of `sfq / sfk / sfv`: the call goes to the copy. A `rel_bias` goes with it as the sheared
-   bias (main's route) when the sheared kernel takes it, except where that kernel cannot launch:
-   on SM100 / SM110 with a float32 `out`, `num_splits <= 1` and more than 56 packed rows (rows
-   times the GQA group unless `pack_gqa=False`; a CUDA-tensor or absent row count counts as more)
+1. Any of `sfq / sfk / sfv`: the call goes to the copy; `max_seqlen_q` must then be a host int
+   (the copy does host arithmetic on it), and a CUDA tensor raises `ValueError`. A `rel_bias`
+   goes with it as the sheared bias (main's route) when the sheared kernel takes it, except where
+   that kernel cannot launch: on SM100 / SM110 with a float32 `out`, `num_splits <= 1` and rows
+   times the GQA group above 56 (whatever `pack_gqa` is; `max_seqlen_q=None` counts total_q),
    the bias tile reaches 64 rows and the kernel needs 250880 > 232448 bytes of shared memory
-   (main included; measured on SM100 and SM103, SM110 assumed alike; `_sheared_scales_overflow`).
-   There, and where the sheared kernel does not take it, the `rel_bias` is a `score_mod` on the
-   copy's block-scaled forward. A 16-bit `out` or none (the served path) always takes the sheared bias.
+   (main included; `_sheared_scales_overflow`). There, and where the sheared kernel does not
+   take it, the `rel_bias` is a `score_mod` on the copy's block-scaled forward. Every call the
+   sheared kernel takes with a 16-bit `out` or none (the served path) gets the sheared bias.
+   The limit was measured at head_dim 128, MXFP8 Q / K / V and a 16-bit bias, on SM100 and
+   SM103; SM110 is assumed, not measured. An open split count (`num_splits` 0 / -1) with a
+   float32 `out` is counted as one split, so a call the copy would split may take the slower
+   `score_mod` (float32 `out` only; never the served path).
 2. `rel_bias`, no `qv`, rows != 1 (prefill / extend), or any rows on SM90: the copy, when the
    sheared kernel takes it. SM100 / SM110 decode stays on this directory's forward (SwapAB,
    faster than main); SM90 has no SwapAB, so its decode keeps main's kernel.

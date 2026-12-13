@@ -308,29 +308,46 @@ def test_served_mxfp8_prefill_keeps_main_sheared_route(routes):
 
 @needs_sm100
 @pytest.mark.parametrize(
-    "rows, num_splits, route",
+    "rows, num_splits, pack_gqa, route",
     [
-        (14, 1, "legacy+scales+sheared"),
-        (15, 1, "legacy+scales+score_mod"),
-        (129, 2, "legacy+scales+sheared"),
+        (14, 1, None, "legacy+scales+sheared"),
+        (15, 1, None, "legacy+scales+score_mod"),
+        # The copy sizes the bias tile from rows times the group even when GQA is not packed.
+        (15, 1, False, "legacy+scales+score_mod"),
+        (129, 2, None, "legacy+scales+sheared"),
     ],
-    ids=["packed56", "packed60", "split"],
+    ids=["packed56", "packed60", "packed60_pack_gqa_false", "split"],
 )
-def test_block_scales_rel_bias_fp32_out_boundary(routes, rows, num_splits, route):
+def test_block_scales_rel_bias_fp32_out_boundary(routes, rows, num_splits, pack_gqa, route):
     """With block scales and an unsplit FP32 out, main's sheared kernel launches up to 56
-    packed query rows (bias tile 56) and overflows shared memory from 57 (tile 64) on SM100
-    and SM103; split partials fit. The route follows that limit and each result is correct."""
+    query rows times the GQA group (bias tile 56) and overflows shared memory from 57 (tile 64)
+    on SM100 and SM103; split partials fit. The route follows that limit and each result is correct."""
     heads = 4 * KV_HEADS
     scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs((rows,), (rows + 300,), 1024, heads=heads)
     kwargs = _kwargs((rows,), (rows + 300,), page_table, num_splits=num_splits)
     out, lse = _call(
-        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None, pack_gqa=None,
+        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None, pack_gqa=pack_gqa,
         sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"],
     )
     assert routes == [route]
     ref_out, ref_lse = _reference(q, k, v, kwargs, rel_bias, None)
     assert (out - ref_out).abs().max().item() < 3e-2
     assert (lse - ref_lse).abs().max().item() < 1e-2
+
+
+@needs_sm100
+def test_block_scales_with_tensor_max_seqlen_q_is_rejected(routes):
+    """Block scales need a host-int max_seqlen_q: the frozen copy does host arithmetic on it
+    (a sync, and an error under graph capture), so a CUDA tensor is rejected up front."""
+    scaled, _, page_table, rel_bias = _mxfp8_inputs((129,), (384,), 1024)
+    kwargs = _kwargs((129,), (384,), page_table)
+    kwargs["max_seqlen_q"] = torch.tensor(129, device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="host int"):
+        _call(
+            scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None,
+            sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"],
+        )
+    assert routes == []
 
 
 @pytest.mark.parametrize(

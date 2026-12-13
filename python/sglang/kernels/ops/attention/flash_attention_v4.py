@@ -113,26 +113,23 @@ def _legacy_rel_bias_ok(
 
 
 # Measured on SM100 / SM103 (main too): with block scales, an unsplit float32 out and a
-# bias tile of 64+ packed rows the sheared kernel needs 250880 > 232448 bytes of smem.
+# bias tile of 64+ rows the sheared kernel needs 250880 > 232448 bytes of smem.
 def _sheared_scales_overflow(
     q: torch.Tensor,
     k: torch.Tensor,
     out: Optional[torch.Tensor],
-    rows: object,
-    pack_gqa: Optional[bool],
+    rows: Optional[int],
     num_splits: int,
 ) -> bool:
     if out is None or out.dtype != torch.float32 or num_splits > 1:
         return False
     if torch.cuda.get_device_capability(q.device)[0] not in (10, 11):
         return False
-    # A CUDA-tensor or absent row count is not read on the host.
-    if rows is None or torch.is_tensor(rows):
-        return True
-    group = q.shape[-2] // k.shape[-2]
-    packed_rows = rows * group if pack_gqa is not False else rows
-    # The copy's bias tile is packed_rows rounded up to 8 (capped at 128).
-    return packed_rows > 56
+    # The copy reads an absent max_seqlen_q as total_q, and sizes the bias tile from rows
+    # times the GQA group (rounded up to 8, capped at 128) whatever pack_gqa is.
+    if rows is None:
+        rows = q.shape[0]
+    return rows * (q.shape[-2] // k.shape[-2]) > 56
 
 
 def _check_rel_bias_as_score_mod(
@@ -401,6 +398,9 @@ def flash_attn_varlen_func(
     # MXFP8 block scales, and rel_bias calls the old sheared-bias kernel takes (prefill /
     # extend; on SM90 decode too) run on the frozen pre-beta43 copy; see cute/UPSTREAM.md.
     has_block_scales = sfq is not None or sfk is not None or sfv is not None
+    # The copy does host arithmetic on max_seqlen_q (a sync, an error under graph capture).
+    if has_block_scales and torch.is_tensor(max_seqlen_q):
+        raise ValueError("FA4: block scales need max_seqlen_q as a host int, not a tensor.")
     legacy_rel_bias = False
     if rel_bias is not None:
         if qv is not None:
@@ -425,7 +425,7 @@ def flash_attn_varlen_func(
         if has_block_scales and (
             not legacy_rel_bias
             or _sheared_scales_overflow(
-                q=q, k=k, out=out, rows=rows, pack_gqa=pack_gqa, num_splits=num_splits
+                q=q, k=k, out=out, rows=rows, num_splits=num_splits
             )
         ):
             _check_rel_bias_as_score_mod(rel_bias_presheared, score_mod, aux_tensors, softcap)
