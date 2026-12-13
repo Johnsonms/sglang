@@ -663,10 +663,12 @@ def _validate_block_scales(
     if rowwise:
         # Varlen Q / K and a paged K are served; block sparsity is not.
         layout_inputs = layout_inputs[-1:]
-    if any(t is not None for t in layout_inputs) or num_splits != 1:
+    if pv and num_splits != 1:
+        raise NotImplementedError(f"{mode} supports only unsplit attention")
+    if any(t is not None for t in layout_inputs):
         raise NotImplementedError(
-            f"{mode} supports only unsplit attention"
-            + ("" if rowwise else ", dense unless the scales are row-wise")
+            f"{mode} supports only "
+            + ("attention without block sparsity" if rowwise else "dense attention")
         )
     if pv and (any(t is not None for t in pv_unsupported) or softcap not in (None, 0.0)):
         raise NotImplementedError(
