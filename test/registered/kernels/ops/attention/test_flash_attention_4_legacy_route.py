@@ -57,16 +57,16 @@ def routes(monkeypatch):
     return seen
 
 
-def _inputs(q_lens, k_lens, rel_extent, seed=0):
+def _inputs(q_lens, k_lens, rel_extent, seed=0, heads=HEADS, kv_heads=KV_HEADS):
     torch.manual_seed(seed)
     device, batch = "cuda", len(q_lens)
     pages = -(-max(k_lens) // PAGE_SIZE)
     total_q = sum(q_lens)
-    q = (torch.randn(total_q, HEADS, HEAD_DIM, device=device) * 0.3).bfloat16()
-    k = torch.randn(batch * pages, PAGE_SIZE, KV_HEADS, HEAD_DIM, device=device).bfloat16()
+    q = (torch.randn(total_q, heads, HEAD_DIM, device=device) * 0.3).bfloat16()
+    k = torch.randn(batch * pages, PAGE_SIZE, kv_heads, HEAD_DIM, device=device).bfloat16()
     v = torch.randn_like(k)
     page_table = torch.randperm(batch * pages, device=device, dtype=torch.int32)
-    rel_bias = torch.randn(total_q, HEADS, rel_extent, device=device).bfloat16()
+    rel_bias = torch.randn(total_q, heads, rel_extent, device=device).bfloat16()
     return q, k, v, page_table.view(batch, pages), rel_bias
 
 
@@ -222,16 +222,16 @@ def test_rel_bias_prefill_open_split_count_does_not_depend_on_the_batch(routes):
     assert not differing, f"rows differ from the single-sequence call at batch {differing}"
 
 
-def _mxfp8_inputs(q_lens, k_lens, rel_extent):
+def _mxfp8_inputs(q_lens, k_lens, rel_extent, heads=HEADS, kv_heads=KV_HEADS):
     from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
 
-    q, k, v, page_table, rel_bias = _inputs(q_lens, k_lens, rel_extent)
+    q, k, v, page_table, rel_bias = _inputs(q_lens, k_lens, rel_extent, heads=heads, kv_heads=kv_heads)
     e8m0 = torch.float8_e8m0fnu
     qm = to_mxfp8(q)
     km, vm = (to_mxfp8(x.flatten(0, 1)) for x in (k, v))
 
     def paged(x):
-        return x.view(k.shape[0], PAGE_SIZE, KV_HEADS, -1)
+        return x.view(k.shape[0], PAGE_SIZE, kv_heads, -1)
 
     def dequantize(data, scales):
         scale = torch.exp2(scales.view(torch.uint8).float() - 127)
@@ -253,28 +253,87 @@ def _mxfp8_inputs(q_lens, k_lens, rel_extent):
 
 @needs_sm100
 @pytest.mark.parametrize(
-    "q_lens, k_lens, rel_extent, route",
+    "q_lens, k_lens, rel_extent, pack_gqa, route",
     [
-        ((129, 8), (384, 200), 1024, "legacy+scales+score_mod"),
-        ((129,), (384,), 1000, "legacy+scales+score_mod"),
-        ((1, 1), (384, 200), 1024, "legacy+scales+sheared"),
+        ((129, 8), (384, 200), 1024, False, "legacy+scales+score_mod"),
+        # The copy's MXFP8 forward packs GQA groups that divide 128 only (main too).
+        ((129, 8), (384, 200), 1024, True, "legacy+scales+score_mod"),
+        ((129, 8), (384, 200), 1024, None, "legacy+scales+score_mod"),
+        ((129,), (384,), 1000, False, "legacy+scales+score_mod"),
+        ((1, 1), (384, 200), 1024, False, "legacy+scales+sheared"),
     ],
-    ids=["prefill", "prefill_extent1000", "decode"],
+    ids=["prefill", "prefill_pack_gqa", "prefill_pack_gqa_unset", "prefill_extent1000", "decode"],
 )
-def test_block_scales_with_rel_bias_keep_the_scales(routes, q_lens, k_lens, rel_extent, route):
+def test_block_scales_with_rel_bias_keep_the_scales(
+    routes, q_lens, k_lens, rel_extent, pack_gqa, route
+):
     """MXFP8 Q / K / V with rel_bias: the scales reach the frozen copy and the result
     matches the dequantized FP32 reference. Rows > 1 take the bias as a score_mod (the
     sheared stage does not fit beside the block scales); decode keeps main's sheared path."""
-    scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs(q_lens, k_lens, rel_extent)
+    heads = HEADS if pack_gqa is False else 4 * KV_HEADS
+    scaled, (q, k, v), page_table, rel_bias = _mxfp8_inputs(q_lens, k_lens, rel_extent, heads=heads)
     kwargs = _kwargs(q_lens, k_lens, page_table)
     out, lse = _call(
-        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None,
+        scaled["q"], scaled["k"], scaled["v"], kwargs, rel_bias, None, pack_gqa=pack_gqa,
         sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"],
     )
     assert routes == [route]
     ref_out, ref_lse = _reference(q, k, v, kwargs, rel_bias, None)
     assert (out - ref_out).abs().max().item() < 3e-2
     assert (lse - ref_lse).abs().max().item() < 1e-2
+
+@pytest.mark.parametrize(
+    "case", ["synced_prefill", "synced_decode", "block_scales_prefill"]
+)
+def test_rel_bias_with_softcap_is_rejected(routes, case):
+    """Every route that serves rel_bias as a score_mod rejects softcap with a clear error
+    (score_mod and softcap cannot be combined in either forward)."""
+    if case == "synced_decode" and torch.cuda.get_device_capability()[0] == 9:
+        pytest.skip("SM90 decode takes the sheared kernel")
+    if case == "block_scales_prefill" and torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("MXFP8 block scales need an SM100-family GPU")
+    extra = {}
+    if case == "block_scales_prefill":
+        scaled, _, page_table, rel_bias = _mxfp8_inputs((129,), (384,), 1024)
+        q, k, v = scaled["q"], scaled["k"], scaled["v"]
+        extra = dict(sfq=scaled["sfq"], sfk=scaled["sfk"], sfv=scaled["sfv"])
+        kwargs = _kwargs((129,), (384,), page_table)
+    else:
+        q_lens = (300,) if case == "synced_prefill" else (1,)
+        # Extent 1000 keeps the prefill call off the sheared kernel.
+        q, k, v, page_table, rel_bias = _inputs(q_lens, (384,), 1000 if case == "synced_prefill" else 1024)
+        kwargs = _kwargs(q_lens, (384,), page_table)
+    with pytest.raises(ValueError, match="softcap"):
+        _call(q, k, v, kwargs, rel_bias, None, softcap=30.0, **extra)
+    assert routes == []
+
+
+def test_rel_bias_with_qv_is_rejected(routes):
+    q, k, v, page_table, rel_bias = _inputs((300,), (384,), 1024)
+    qv = torch.zeros(300, HEADS, 512, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="qv"):
+        _call(q, k, v, _kwargs((300,), (384,), page_table), rel_bias, None, qv=qv)
+    assert routes == []
+
+
+def test_tensor_max_seqlen_q_hint_is_not_read_on_the_host(routes):
+    """A CUDA-tensor max_seqlen_q is not compared on the host (a sync, and an error under graph
+    capture): rel_bias then stays on the synced forward's score_mod path."""
+    q_lens, k_lens = (300, 40), (1200, 40)
+    q, k, v, page_table, rel_bias = _inputs(q_lens, k_lens, 1024)
+    kwargs = _kwargs(q_lens, k_lens, page_table)
+    kwargs["max_seqlen_q"] = torch.tensor(300, device="cuda", dtype=torch.int32)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out, lse = _call(q, k, v, kwargs, rel_bias, None)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert routes == ["synced"]
+    kwargs["max_seqlen_q"] = 300
+    ref_out, _ = _reference(q, k, v, kwargs, rel_bias, None)
+    assert (out - ref_out).abs().max().item() < 2e-2
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

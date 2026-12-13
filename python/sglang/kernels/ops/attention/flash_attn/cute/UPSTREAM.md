@@ -88,31 +88,40 @@ block-scaled forward and the sheared relative-bias path (`shearing_bias.py`,
 edits allowed in it are those a new CuTe DSL version needs to import and compile it.
 
 Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any beta43 handling.
-"Rows" is `max_seqlen_q` with `cu_seqlens_q`, else `q.shape[1]`; `max_seqlen_q=None` counts as
-more than one. "The sheared kernel takes it" (`_legacy_rel_bias_ok`): SM90 with
+"Rows" is `max_seqlen_q` with `cu_seqlens_q`, else `q.shape[1]`, read as a host int;
+`max_seqlen_q=None` counts as more than one. A CUDA-tensor `max_seqlen_q` is not read on the host
+(that would sync): such a `rel_bias` call stays on this directory's forward. "The sheared kernel takes it" (`_legacy_rel_bias_ok`): SM90 with
 96 < head_dim <= 128, or SM100 / SM110; head_dim == head_dim_v; extent (less 256 if pre-sheared)
 a positive multiple of 128; causal, or a window of exactly the extent; `pack_gqa=False` or a GQA
 group that divides 128 (`pack_gqa` unset packs every group above 1).
 
 1. Any of `sfq / sfk / sfv`: the call goes to the copy. A `rel_bias` goes with it as the sheared
    bias when rows == 1 and the sheared kernel takes it; otherwise as a `score_mod` on the copy's
-   block-scaled forward, since with block scales and more than one row the sheared bias stage
-   overflows shared memory (the launch fails on SM103, on main too). Pre-sheared bias, or
-   `rel_bias` with `score_mod` / `aux_tensors`, then raises `NotImplementedError`.
+   block-scaled forward. With block scales, rows near or above one tile overflow shared memory
+   in the sheared bias stage (129 and 2048 rows fail to launch on SM100 and SM103, main
+   included; 2 rows launch), so every call with more than one row takes the `score_mod`.
 2. `rel_bias`, no `qv`, rows != 1 (prefill / extend), or any rows on SM90: the copy, when the
    sheared kernel takes it. SM100 / SM110 decode stays on this directory's forward (SwapAB,
    faster than main); SM90 has no SwapAB, so its decode keeps main's kernel.
 3. Everything else, and `rel_bias` calls the sheared kernel does not take, runs on this
    directory's forward (`rel_bias` as a `score_mod`).
 
+Wherever `rel_bias` becomes a `score_mod` (rule 1 past one row, rule 3), pre-sheared bias or
+`rel_bias` with `score_mod` / `aux_tensors` raises `NotImplementedError`, `rel_bias` with
+`softcap` raises `ValueError`, and `rel_bias_prep_cache` is unused. `rel_bias` with `qv` (MLA)
+raises `ValueError` on every route. On the SM100 family, `rel_bias` decode leaves `pack_gqa` to
+FA4 (see below) on major 10 only; SM110 decode keeps the callers' `pack_gqa`.
+
 On that route an open split count (`num_splits < 1`, no `qv`) becomes one split in
 batch-invariant mode, as it does here. On the SM100 family prefill / extend and decode of the
 same sequence run on two kernel families; `test_flash_attention_4_legacy_route.py` checks that
 the decode row matches the all-prefill row within the FP32 tolerance.
 
-Remove the copy, the legacy wrapper and the rule when both hold: block scales are served by this
-directory's forward at main's speed (the MXFP8 V rewrite), and relative-bias prefill is served by
-it at main's speed (the staged bias band in upstream FA4, or an equivalent).
+Remove the copy, the legacy wrapper and the rule when all hold: block scales are served by this
+directory's forward at main's speed (the MXFP8 V rewrite); relative-bias prefill is served by it at
+main's speed (the staged bias band in upstream FA4, or an equivalent); and
+`test_flash_attention_4_legacy_route.py`, with its route assertions moved to the remaining
+routes, passes with the copy removed.
 
 ## Changes outside the copied files
 

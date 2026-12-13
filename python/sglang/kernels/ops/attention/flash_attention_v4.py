@@ -40,7 +40,8 @@ def _skip_split_metadata(
     max_seqlen_q: Optional[int],
     num_splits: int,
 ) -> bool:
-    if qv is not None or max_seqlen_q != 1 or num_splits == 1:
+    # A CUDA-tensor max_seqlen_q is not read on the host.
+    if qv is not None or torch.is_tensor(max_seqlen_q) or max_seqlen_q != 1 or num_splits == 1:
         return False
     if not _is_sm100_family(q.device):
         return False
@@ -61,7 +62,8 @@ def _rel_bias_decode_packs(
     q: torch.Tensor, cu_seqlens_q: Optional[torch.Tensor], max_seqlen_q: Optional[int]
 ) -> bool:
     seqlen_q = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
-    if seqlen_q != 1 or not _is_sm100_family(q.device):
+    # A CUDA-tensor hint is not read on the host.
+    if torch.is_tensor(seqlen_q) or seqlen_q != 1 or not _is_sm100_family(q.device):
         return False
     from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
 
@@ -108,6 +110,23 @@ def _legacy_rel_bias_ok(
             or (right is not None and right >= 0 and left + right + 1 == extent)
         )
     )
+
+
+def _check_rel_bias_as_score_mod(
+    rel_bias_presheared: bool,
+    score_mod: Optional[Callable],
+    aux_tensors: Optional[list],
+    softcap: Optional[float],
+) -> None:
+    if rel_bias_presheared or score_mod is not None or aux_tensors:
+        raise NotImplementedError(
+            "FA4: pre-sheared relative bias, or rel_bias combined with "
+            "score_mod / aux_tensors, is not supported."
+        )
+    if softcap is not None and softcap != 0.0:
+        raise ValueError(
+            "FA4: rel_bias served as a score_mod cannot be combined with softcap."
+        )
 
 
 # score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
@@ -361,9 +380,15 @@ def flash_attn_varlen_func(
     has_block_scales = sfq is not None or sfk is not None or sfv is not None
     legacy_rel_bias = False
     if rel_bias is not None:
+        if qv is not None:
+            raise ValueError("FA4: rel_bias with qv (MLA) is not supported.")
+        # Query rows per sequence as a host int (None counts as more than one). A CUDA-tensor
+        # hint is not read on the host; such calls stay off the sheared kernel.
         rows = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
+        host_rows = not torch.is_tensor(rows)
+        one_row = host_rows and rows == 1
         # SM90 decode too: there the synced forward has no SwapAB and the score_mod is slower.
-        if has_block_scales or (qv is None and (rows != 1 or _is_sm90(q.device))):
+        if has_block_scales or (host_rows and (not one_row or _is_sm90(q.device))):
             legacy_rel_bias = _legacy_rel_bias_ok(
                 q=q,
                 k=k,
@@ -374,14 +399,10 @@ def flash_attn_varlen_func(
                 window_size=window_size,
                 pack_gqa=pack_gqa,
             )
-        # With block scales and more than one query row the sheared bias stage overflows
-        # shared memory (launch fails on SM103, main included): use score_mod there.
-        if has_block_scales and (rows != 1 or not legacy_rel_bias):
-            if rel_bias_presheared or score_mod is not None or aux_tensors:
-                raise NotImplementedError(
-                    "FA4: MXFP8 block scales with pre-sheared rel_bias, or with rel_bias "
-                    "and score_mod / aux_tensors, are not supported."
-                )
+        # With block scales, rows near or above one tile overflow shared memory in the sheared
+        # bias stage (launch fails on SM100 / SM103, main included): score_mod past one row.
+        if has_block_scales and (not one_row or not legacy_rel_bias):
+            _check_rel_bias_as_score_mod(rel_bias_presheared, score_mod, aux_tensors, softcap)
             score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
             aux_tensors = [rel_bias]
             rel_bias = None
@@ -436,11 +457,7 @@ def flash_attn_varlen_func(
     if rel_bias is not None:
         # Apply the bias through score_mod / aux_tensors (same result up to rounding,
         # slower on long rows) until the forward has a relative-bias kernel.
-        if rel_bias_presheared or score_mod is not None or aux_tensors:
-            raise NotImplementedError(
-                "FA4: pre-sheared relative bias, or rel_bias combined with "
-                "score_mod / aux_tensors, is not supported."
-            )
+        _check_rel_bias_as_score_mod(rel_bias_presheared, score_mod, aux_tensors, softcap)
         score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
         aux_tensors = [rel_bias]
         if pack_gqa is False and _rel_bias_decode_packs(
