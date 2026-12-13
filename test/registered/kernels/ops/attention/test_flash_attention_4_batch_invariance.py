@@ -52,8 +52,7 @@ def _last_rows(requests, keys, values, queries, window):
             padded[: source.shape[0]] = source
             pool.append(padded.view(pages, PAGE_SIZE, *source.shape[1:]))
         table.append(
-            list(range(first_page, first_page + pages))
-            + [0] * (max(num_pages) - pages)
+            list(range(first_page, first_page + pages)) + [0] * (max(num_pages) - pages)
         )
         first_page += pages
         cu_seqlens_q.append(cu_seqlens_q[-1] + num_q)
@@ -72,7 +71,9 @@ def _last_rows(requests, keys, values, queries, window):
         num_splits=1,
     )
     torch.cuda.synchronize()
-    return {r: out[cu_seqlens_q[i + 1] - 1].clone() for i, (r, _) in enumerate(requests)}
+    return {
+        r: out[cu_seqlens_q[i + 1] - 1].clone() for i, (r, _) in enumerate(requests)
+    }
 
 
 @pytest.mark.parametrize("window", [(-1, -1), (127, 0)], ids=["full", "swa128"])

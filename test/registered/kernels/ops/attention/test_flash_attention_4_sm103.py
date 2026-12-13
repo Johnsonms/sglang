@@ -53,7 +53,9 @@ class _RecordingForwardSm100(FlashAttentionForwardSm100):
 
 
 @cute.jit
-def _identity_score_mod(tSrS_ssa, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+def _identity_score_mod(
+    tSrS_ssa, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+):
     return tSrS_ssa
 
 
@@ -241,7 +243,9 @@ def test_red_max_only_where_it_is_exact(monkeypatch):
         ]
         _RecordingForwardSm100.instances.clear()
         with monkeypatch.context() as m:
-            m.setattr(fa4_interface, "FlashAttentionForwardSm100", _RecordingForwardSm100)
+            m.setattr(
+                fa4_interface, "FlashAttentionForwardSm100", _RecordingForwardSm100
+            )
             m.setattr(fa4_interface._flash_attn_fwd, "compile_cache", {})
             fa4_interface._flash_attn_fwd(q, k, v, **kwargs)
         (fwd,) = _RecordingForwardSm100.instances
