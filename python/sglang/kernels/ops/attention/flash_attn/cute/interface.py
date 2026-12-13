@@ -692,8 +692,9 @@ def _validate_block_scales(
         if v_dequant:
             kv_sf.append((scales.v_rowwise, v, "scales.v_rowwise"))
         page_chunks = _sf_page_chunks(scales, k, layout_inputs_all[4])
+        device = q.device
         for sf, x, name in ((scales.q, q, "scales.q"), *kv_sf):
-            if sf.dtype != torch.float8_e8m0fnu or sf.device != x.device:
+            if sf.dtype != torch.float8_e8m0fnu or sf.device != device or x.device != device:
                 raise ValueError(f"{name} must be UE8M0 on the same device as its operand")
             if page_chunks and x is not q:
                 if sf.shape != (k.shape[0], k.shape[2], 32, 4, 4) or not sf.is_contiguous():
@@ -702,13 +703,15 @@ def _validate_block_scales(
                         f"{(k.shape[0], k.shape[2], 32, 4, 4)}, got {tuple(sf.shape)}"
                     )
                 continue
-            if sf.shape != (*x.shape[:-1], x.shape[-1] // 32):
+            sf_shape, x_shape = sf.shape, x.shape
+            if len(sf_shape) != len(x_shape) or sf_shape[:-1] != x_shape[:-1] or sf_shape[-1] != x_shape[-1] // 32:
                 raise ValueError(
                     f"Row-wise {name} must have shape "
-                    f"{(*x.shape[:-1], x.shape[-1] // 32)}, got {tuple(sf.shape)}"
+                    f"{(*x_shape[:-1], x_shape[-1] // 32)}, got {tuple(sf_shape)}"
                 )
             # A row's scales are read as one 4-byte word; rows may be strided (a pool view).
-            if sf.stride(-1) != 1 or sf.data_ptr() % 4 or any(st % 4 for st in sf.stride()[:-1]):
+            strides = sf.stride()
+            if strides[-1] != 1 or sf.data_ptr() % 4 or any(st % 4 for st in strides[:-1]):
                 raise ValueError(
                     f"Row-wise {name} needs contiguous, 4-byte aligned scales in each row"
                 )
