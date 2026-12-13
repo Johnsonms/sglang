@@ -189,7 +189,9 @@ def test_prefill_and_batch_invariant_mode_keep_the_pin(routes, monkeypatch):
         _call(q, k, v, kwargs, None)
     finally:
         batch_invariance.set_batch_invariant(previous)
-    assert routes == [[False, False], [False, False]]
+    # The two-row call goes to the frozen pre-sync kernels (flash_attn/cute_legacy), not
+    # through the synced forward: only the batch-invariant decode call is recorded.
+    assert routes == [[False, False]]
 
 
 if __name__ == "__main__":
