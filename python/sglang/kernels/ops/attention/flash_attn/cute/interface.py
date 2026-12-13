@@ -521,6 +521,10 @@ class BlockScales(NamedTuple):
     v: torch.Tensor | None = None
     v_bf16: torch.Tensor | None = None
     pv_normalizer: Literal["rounded_p", "fp32"] = "rounded_p"
+    # Row-wise q / k scales: q.shape[:-1] + (head_dim // 32,) and the same for k, one scale per
+    # row per 32 head_dim elements, in place of the interleave_sf buffers. Required for varlen
+    # or packed (PackGQA) Q and for a paged K; QK MXFP8 with head_dim 128 only.
+    rowwise: bool = False
 
 
 def _check_shared_kv_scales(scales) -> None:
@@ -629,13 +633,22 @@ def _validate_block_scales(
         ):
             raise ValueError("v_bf16 must be BF16 with the same shape and device as V")
         layout_inputs += (gather_kv_indices,)
+    rowwise = scales.rowwise
+    if rowwise and (pv or q.shape[-1] != 128):
+        raise NotImplementedError("Row-wise MXFP8 scales support QK MXFP8 with head_dim 128")
+    if rowwise:
+        # Varlen Q / K and a paged K are served; block sparsity is not.
+        layout_inputs = layout_inputs[-1:]
     if any(t is not None for t in layout_inputs) or num_splits != 1:
-        raise NotImplementedError(f"{mode} supports only dense, unsplit attention")
+        raise NotImplementedError(
+            f"{mode} supports only unsplit attention"
+            + ("" if rowwise else ", dense unless the scales are row-wise")
+        )
     if pv and (any(t is not None for t in pv_unsupported) or softcap not in (None, 0.0)):
         raise NotImplementedError(
             "Native MXFP8 PV does not support sinks, softcap, modifiers, or auxiliary data"
         )
-    if any(t.ndim != 4 for t in (q, k, v)):
+    if not rowwise and any(t.ndim != 4 for t in (q, k, v)):
         raise ValueError(f"{mode} requires Q/K/V in (batch, seqlen, heads, dim) layout")
     v_dtype = torch.float8_e4m3fn if pv else torch.bfloat16
     if q.dtype != torch.float8_e4m3fn or k.dtype != q.dtype or v.dtype != v_dtype:
@@ -645,6 +658,18 @@ def _validate_block_scales(
         raise NotImplementedError(f"{mode} supports head dimensions 64 and 128")
     if requires_grad or (v_bf16 is not None and v_bf16.requires_grad):
         raise NotImplementedError(f"{mode} is forward-only")
+    if rowwise:
+        for sf, x, name in ((scales.q, q, "scales.q"), (scales.k, k, "scales.k")):
+            if sf.dtype != torch.float8_e8m0fnu or sf.device != x.device:
+                raise ValueError(f"{name} must be UE8M0 on the same device as its operand")
+            if sf.shape != (*x.shape[:-1], x.shape[-1] // 32) or not sf.is_contiguous():
+                raise ValueError(
+                    f"Row-wise {name} must be contiguous with shape "
+                    f"{(*x.shape[:-1], x.shape[-1] // 32)}, got {tuple(sf.shape)}"
+                )
+            if sf.data_ptr() % 4 != 0:
+                raise ValueError(f"Row-wise {name} must be 4-byte aligned")
+        return scales
     # (scales, operand, name, MN extent, K extent); K is the scaled (reduction) axis.
     sf_layouts = [
         (scales.q, q, "scales.q", q.shape[1], q.shape[3]),
@@ -822,6 +847,7 @@ def _flash_attn_fwd(
     )
     v_bf16 = block_scales.v_bf16 if qk_blockscaled else None
     pv_normalizer = block_scales.pv_normalizer if qk_blockscaled else "rounded_p"
+    sf_rowwise = qk_blockscaled and block_scales.rowwise
     if cu_seqlens_k is None:
         if page_table is None:
             assert k is None or k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
@@ -1051,6 +1077,7 @@ def _flash_attn_fwd(
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
+        mxfp8_rowwise=sf_rowwise,
         pv_normalizer=PvNormalizer(pv_normalizer),
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
@@ -1440,7 +1467,8 @@ def _flash_attn_fwd(
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
-                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
+                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer,
+                        sf_rowwise)
 
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -1644,11 +1672,16 @@ def _flash_attn_fwd(
                     )
             else:
                 fwd_cls = FlashAttentionForwardSm100
+                if qk_blockscaled and page_size not in [None, config.tile_n] and v.dtype != k.dtype:
+                    # The cp.async page loader is built for one K / V element type.
+                    raise NotImplementedError(
+                        f"QK MXFP8 with BF16 V requires page_size == {config.tile_n}"
+                    )
                 # SwapAB never runs block scales (config.SWAPAB.rejection).
                 mxfp8_kwargs = (
                     dict(
                         qk_blockscaled=True, pv_blockscaled=pv_blockscaled,
-                        pv_normalizer=pv_normalizer,
+                        pv_normalizer=pv_normalizer, sf_rowwise=sf_rowwise,
                     )
                     if qk_blockscaled
                     else {}
@@ -4229,9 +4262,10 @@ def flash_attn_varlen_func(
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
     """
-    if isinstance(scales, BlockScales):
+    if isinstance(scales, BlockScales) and not scales.rowwise:
         raise NotImplementedError(
-            "MXFP8 BlockScales support only dense attention: use flash_attn_func"
+            "Interleaved MXFP8 BlockScales support only dense attention: use flash_attn_func, "
+            "or row-wise scales"
         )
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk

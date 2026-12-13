@@ -139,6 +139,8 @@ def work_q_block(work_m, stage, cta_rank, *, q_stage: int, cta_group_size: int):
 
 # MXFP8: one E8M0 scale per 32 elements along the MMA reduction axis.
 MXFP8_SF_VEC_SIZE = 32
+# One tcgen05.cp chunk of UE8M0 scales: 128 rows x 4 scales (head_dim <= 128).
+SF_CHUNK_BYTES = 512
 
 
 def with_stage_stride(layout: cute.ComposedLayout, stage_stride: int) -> cute.ComposedLayout:
@@ -236,6 +238,7 @@ class FlashAttentionForwardSm100:
         qk_blockscaled: bool = False,
         pv_blockscaled: bool = False,
         pv_normalizer: str = "rounded_p",
+        sf_rowwise: bool = False,
         batch_invariant: bool = False,
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
@@ -247,10 +250,17 @@ class FlashAttentionForwardSm100:
         if pv_blockscaled:
             assert qk_blockscaled and not is_local
         self.qk_blockscaled = qk_blockscaled
+        # Row-wise scales: mSFQ / mSFK have the shape of Q / K with head_dim // 32 scales per
+        # row, instead of the interleaved 512-per-tile chunks. A load warp copies each tile's
+        # scales into the chunk layout (load_sf_rows), which a TMA transfer cannot do; this is
+        # what varlen or packed Q and a paged K need.
+        self.sf_rowwise = sf_rowwise
+        assert not sf_rowwise or (qk_blockscaled and not pv_blockscaled and head_dim == 128)
         if qk_blockscaled:
             assert head_dim in (64, 128) and head_dim_v in (None, 64, 128)
             assert not config.use_2cta_instrs
-            assert not (config.pack_gqa or is_varlen_q or paged_kv_non_tma or config.num_splits > 1)
+            assert sf_rowwise or not (config.pack_gqa or is_varlen_q or paged_kv_non_tma)
+            assert config.num_splits == 1
             assert config.tile_m == 128 and config.tile_n == 128
             assert not config.use_s_ping_pong
         self.use_tma_KV = not paged_kv_non_tma
@@ -644,8 +654,13 @@ class FlashAttentionForwardSm100:
         if const_expr(self.qk_blockscaled):
             self.mma_tiler_sf = (*self.mma_tiler_qk[:2], max(128, self.head_dim_padded))
             sf_atom = blockscaled_layout.BlockScaledBasicChunk(MXFP8_SF_VEC_SIZE).layout
-            mSFQ = cute.make_tensor(mSFQ.iterator, cute.tile_to_shape(sf_atom, mQ.shape, (2, 1, 3, 4)))
-            mSFK = cute.make_tensor(mSFK.iterator, cute.tile_to_shape(sf_atom, mK.shape, (2, 1, 3, 4)))
+            if const_expr(self.sf_rowwise):
+                # The views of Q and K, with head_dim // 32 scales in place of head_dim.
+                mSFQ = cute.make_tensor(mSFQ.iterator, cute.select(mSFQ.layout, mode=Q_layout_transpose))
+                mSFK = cute.make_tensor(mSFK.iterator, cute.select(mSFK.layout, mode=KV_layout_transpose))
+            else:
+                mSFQ = cute.make_tensor(mSFQ.iterator, cute.tile_to_shape(sf_atom, mQ.shape, (2, 1, 3, 4)))
+                mSFK = cute.make_tensor(mSFK.iterator, cute.tile_to_shape(sf_atom, mK.shape, (2, 1, 3, 4)))
             # Without dedicated columns, QK_i's SFs reuse the other S slot below P.
             # With two Q stages, the softmax load fence + sf_overlap barrier protects reuse;
             # with one stage, that S slot is unused.
@@ -844,6 +859,8 @@ class FlashAttentionForwardSm100:
         if const_expr(self.pack_gqa):
             nheads_kv = mK.shape[2]
             mQ = pack_gqa_layout(mQ, self.qhead_per_kvhead, nheads_kv, head_idx=2)
+            if const_expr(self.sf_rowwise):
+                mSFQ = pack_gqa_layout(mSFQ, self.qhead_per_kvhead, nheads_kv, head_idx=2)
             mO = pack_gqa_layout(mO, self.qhead_per_kvhead, nheads_kv, head_idx=2)
             if const_expr(mLSE is not None):
                 mLSE = pack_gqa_layout(mLSE, self.qhead_per_kvhead, nheads_kv, head_idx=1)
@@ -935,22 +952,27 @@ class FlashAttentionForwardSm100:
             sSFK_layout = blockscaled_layout.make_smem_layout_sfb(
                 tiled_mma_qk, self.mma_tiler_sf, MXFP8_SF_VEC_SIZE, self.kv_stage,
             )
-            tma_atom_SFQ, mSFQ = cute.nvgpu.make_tiled_tma_atom_A(
-                tma_load_op, mSFQ, cute.select(sSFQ_layout, mode=[0, 1, 2]),
-                self.mma_tiler_sf, tiled_mma_qk, cta_layout_vmnk.shape,
-                internal_type=cutlass.Int16,
-            )
-            tma_atom_SFK, mSFK = cute.nvgpu.make_tiled_tma_atom_B(
-                tma_load_op, mSFK, cute.select(sSFK_layout, mode=[0, 1, 2]),
-                self.mma_tiler_sf, tiled_mma_qk, cta_layout_vmnk.shape,
-                internal_type=cutlass.Int16,
-            )
-            self.tma_copy_bytes["Q"] += cute.size_in_bytes(
-                cutlass.Float8E8M0FNU, cute.select(sSFQ_layout, mode=[0, 1, 2]),
-            )
-            self.tma_copy_bytes["K"] += cute.size_in_bytes(
-                cutlass.Float8E8M0FNU, cute.select(sSFK_layout, mode=[0, 1, 2]),
-            )
+            if const_expr(self.sf_rowwise):
+                # load_sf_rows writes one 512-byte chunk per stage.
+                assert cute.cosize(sSFQ_layout) == SF_CHUNK_BYTES * self.q_stage
+                assert cute.cosize(sSFK_layout) == SF_CHUNK_BYTES * self.kv_stage
+            else:
+                tma_atom_SFQ, mSFQ = cute.nvgpu.make_tiled_tma_atom_A(
+                    tma_load_op, mSFQ, cute.select(sSFQ_layout, mode=[0, 1, 2]),
+                    self.mma_tiler_sf, tiled_mma_qk, cta_layout_vmnk.shape,
+                    internal_type=cutlass.Int16,
+                )
+                tma_atom_SFK, mSFK = cute.nvgpu.make_tiled_tma_atom_B(
+                    tma_load_op, mSFK, cute.select(sSFK_layout, mode=[0, 1, 2]),
+                    self.mma_tiler_sf, tiled_mma_qk, cta_layout_vmnk.shape,
+                    internal_type=cutlass.Int16,
+                )
+                self.tma_copy_bytes["Q"] += cute.size_in_bytes(
+                    cutlass.Float8E8M0FNU, cute.select(sSFQ_layout, mode=[0, 1, 2]),
+                )
+                self.tma_copy_bytes["K"] += cute.size_in_bytes(
+                    cutlass.Float8E8M0FNU, cute.select(sSFK_layout, mode=[0, 1, 2]),
+                )
 
         sSFP_layout, sSFV_layout, tma_atom_SFV = None, None, None
         if const_expr(self.pv_blockscaled):
@@ -2047,7 +2069,37 @@ class FlashAttentionForwardSm100:
                 )
 
             load_SFQ_fn, tKsSFK, tKgSFK = None, None, None
-            if const_expr(self.qk_blockscaled):
+            load_sfk_rows = None
+            if const_expr(self.sf_rowwise):
+                # (rows, 4) of this batch and head; rows are packed like Q's with PackGQA.
+                mSFQ_cur = seqlen.offset_batch_Q(mSFQ, batch_idx, dim=3)[None, None, head_idx]
+                num_q_rows = seqlen.seqlen_q * (
+                    self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+                )
+                load_Q = partial(
+                    load_Q,
+                    load_sf_rows_fn=partial(
+                        self.load_sf_rows, mSFQ_cur, sSFQ, tidx, num_q_rows, None, None,
+                    ),
+                    work_m_sf=work_m,
+                )
+                if const_expr(mPageTable is None):
+                    if const_expr(not seqlen.has_cu_seqlens_k):
+                        mSFK_cur = mSFK[None, None, head_idx_kv, batch_idx]
+                    else:
+                        mSFK_cur = cute.domain_offset(
+                            (seqlen.offset_k, 0), mSFK[None, None, head_idx_kv]
+                        )
+                    load_sfk_rows = partial(
+                        self.load_sf_rows, mSFK_cur, sSFK, tidx, seqlen.seqlen_k, None, None,
+                    )
+                else:
+                    load_sfk_rows = partial(
+                        self.load_sf_rows, mSFK[None, None, head_idx_kv, None], sSFK, tidx,
+                        seqlen.seqlen_k, mPageTable[batch_idx, None],
+                        FastDivmodDivisorV2(mK.shape[0]),
+                    )
+            elif const_expr(self.qk_blockscaled):
                 mSFQ_cur = mSFQ[None, None, head_idx, batch_idx]
                 gSFQ = cute.local_tile(mSFQ_cur, (tiler_gQ[0], self.mma_tiler_sf[2]), (work_m, 0))
                 gSFQ = layout_utils.select(
@@ -2128,6 +2180,7 @@ class FlashAttentionForwardSm100:
                 pipeline_kv=pipeline_kv,
                 K_or_V="K",
                 tma_atom_SF=tma_atom_SFK, tXgSF=tKgSFK, tXsSF=tKsSFK,
+                load_sf_rows_fn=load_sfk_rows,
             )
             load_V = partial(
                 self.load_KV,
@@ -4199,8 +4252,13 @@ class FlashAttentionForwardSm100:
         stage: int,
         phase: Int32,
         load_SFQ_fn: Callable | None = None,
+        load_sf_rows_fn: Callable | None = None,
+        work_m_sf: Int32 | None = None,
     ):
         pipeline_q.producer_acquire_w_index_phase(stage, phase)
+        if const_expr(load_sf_rows_fn is not None):
+            # Stored before the TMA issue below, whose completion is what releases the stage.
+            load_sf_rows_fn(self._q_block(work_m_sf, block) * self.m_block_size, stage)
         load_Q_fn(src_idx=block, dst_idx=stage, tma_bar_ptr=pipeline_q.sync_object_full.get_barrier(stage))
         if const_expr(load_SFQ_fn is not None):
             load_SFQ_fn(src_idx=block, dst_idx=stage, tma_bar_ptr=pipeline_q.sync_object_full.get_barrier(stage))
@@ -4217,9 +4275,13 @@ class FlashAttentionForwardSm100:
         block: Int32,
         stage: int,
         phase: Int32,
+        load_sf_rows_fn: Callable | None = None,
+        work_m_sf: Int32 | None = None,
     ):
         assert self.cta_group_size == 1, "cta_group_size must be 1 for non-tma Q load"
         pipeline_q.producer_acquire_w_index_phase(stage, phase)
+        if const_expr(load_sf_rows_fn is not None):
+            load_sf_rows_fn(self._q_block(work_m_sf, block) * self.m_block_size, stage)
         pack_gqa = PackGQA(
             self.m_block_size,
             self.head_dim_padded,
@@ -4256,6 +4318,7 @@ class FlashAttentionForwardSm100:
         tma_atom_SF: cute.CopyAtom | None = None,
         tXgSF: cute.Tensor | None = None,
         tXsSF: cute.Tensor | None = None,
+        load_sf_rows_fn: Callable | None = None,
     ):
         assert K_or_V in ("K", "V", "V_bf16")
         stage, phase = producer_state.index, producer_state.phase
@@ -4271,6 +4334,9 @@ class FlashAttentionForwardSm100:
             # K. So we need to wait for the stage after that (stage 1) to be empty as well.
             if stage == 0:
                 pipeline_kv.sync_object_empty.wait(1, phase)
+        if const_expr(load_sf_rows_fn is not None):
+            # Stored before this stage's TMA issue or cp.async arrival below.
+            load_sf_rows_fn(block * self.n_block_size, stage)
 
         if const_expr(self.use_tma_KV):
             assert tXgX is not None and tXsX is not None and tma_atom is not None
@@ -4297,6 +4363,47 @@ class FlashAttentionForwardSm100:
             paged_kv_manager.load_KV(block, sX_cur, K_or_V)
             cute.arch.cp_async_commit_group()
             pipeline_kv.sync_object_full.arrive_cp_async_mbarrier(stage)
+
+    @cute.jit
+    def load_sf_rows(
+        self,
+        mSF: cute.Tensor,
+        sSF: cute.Tensor,
+        tidx: Int32,
+        num_rows: Int32,
+        page_table_row: cute.Tensor | None,
+        page_size_divmod: FastDivmodDivisorV2 | None,
+        row0: Int32,
+        stage: Int32,
+    ):
+        """Copy the scales of rows [row0, row0 + 128) into stage's SMEM chunk.
+
+        mSF is (rows, 4) for one batch and head, or (page_size, 4, num_pages) with a page
+        table row. The chunk holds row r of the tile at bytes 16 * (r % 32) + 4 * (r // 32),
+        so lane l of one warp moves the four 4-byte rows l, l + 32, l + 64, l + 96 into one
+        16-byte group. Rows at or past num_rows get scale 2^0 and are not read.
+        """
+        if tidx < cute.arch.WARP_SIZE:
+            num_stages = cute.cosize(sSF.layout) // SF_CHUNK_BYTES
+            sSF_words = cute.make_tensor(
+                cute.recast_ptr(sSF.iterator, dtype=Int32),
+                cute.make_layout((SF_CHUNK_BYTES // 4, num_stages)),
+            )
+            for i in cutlass.range_constexpr(4):
+                row = row0 + tidx + i * cute.arch.WARP_SIZE
+                word = Int32(0x7F7F7F7F)
+                if row < num_rows:
+                    if const_expr(page_table_row is not None):
+                        page, page_offset = resolve_paged_token(
+                            page_table_row, row, page_size_divmod
+                        )
+                        sf_ptr = utils.elem_pointer(mSF, (page_offset, 0, page))
+                    else:
+                        sf_ptr = utils.elem_pointer(mSF, (row, 0))
+                    word = cute.make_tensor(
+                        cute.recast_ptr(sf_ptr, dtype=Int32), cute.make_layout(1)
+                    )[0]
+                sSF_words[tidx * 4 + i, stage] = word
 
     @cute.jit
     def sm_stats_commit(

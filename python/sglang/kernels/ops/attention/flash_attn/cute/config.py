@@ -172,6 +172,9 @@ class FwdHeuristicInputs(NamedTuple):
     has_aux_scalars: bool = False
     # MXFP8: "qk" scales E4M3 Q/K with BF16 V; "pv" also scales E4M3 V; None disables it.
     mxfp8_path: str | None = None
+    # MXFP8 scales stored per row (the shape of Q / K with head_dim // 32 scales) instead of
+    # interleaved chunks: the layout that PackGQA, varlen Q and a paged K can use.
+    mxfp8_rowwise: bool = False
     # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
     pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
 
@@ -1884,8 +1887,11 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             validate_fwd_config(config, inputs)
             return config
     pack_gqa = default_pack_gqa(inputs) if inputs.pack_gqa is None else inputs.pack_gqa
-    # MXFP8 scale chunks are token-major, so GQA uses separate Q heads.
-    if inputs.sparse_mask_per_head or inputs.mxfp8_path is not None:
+    # Interleaved MXFP8 scale chunks are token-major, so GQA uses separate Q heads. Row-wise
+    # scales follow Q's packed rows, but only an explicit request packs them.
+    if inputs.sparse_mask_per_head or (
+        inputs.mxfp8_path is not None and not (inputs.mxfp8_rowwise and inputs.pack_gqa)
+    ):
         pack_gqa = False
     inputs = inputs._replace(pack_gqa=pack_gqa)
     device_capacity = inputs.device_capacity
@@ -2313,9 +2319,14 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError("S and O accumulators exceed the 512 TMEM columns")
 
     if inputs.mxfp8_path is not None and (
-        config.tile_n != 128 or config.num_splits != 1 or config.pack_gqa
+        config.tile_n != 128
+        or config.num_splits != 1
+        or (config.pack_gqa and not inputs.mxfp8_rowwise)
     ):
-        raise ValueError("MXFP8 forward requires 128 x 128 tiles, one split, and no PackGQA")
+        raise ValueError(
+            "MXFP8 forward requires 128 x 128 tiles, one split, and (unless the scales are "
+            "row-wise) no PackGQA"
+        )
     if (
         sm100_native_pv(inputs)
         and inputs.pv_normalizer is PvNormalizer.ROUNDED_P
