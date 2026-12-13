@@ -26,6 +26,34 @@ def is_flash_attention_v4_available() -> bool:
     return _flash_attn_varlen_func is not None
 
 
+@lru_cache(maxsize=None)
+def _is_sm100_family(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+
+
+def _skip_split_metadata(
+    q: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    num_splits: int,
+) -> bool:
+    """Whether a split-KV SM100 decode call runs without per-sequence split metadata.
+
+    Only where SwapAB cannot run (FP8 Q, standard backend): the switch rules SwapAB out."""
+    if qv is not None or max_seqlen_q != 1 or num_splits == 1:
+        return False
+    if not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance, utils
+
+    if batch_invariance.is_batch_invariant():
+        return False
+    return (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or utils._get_sm100_backend_override() is False
+    )
+
+
 @cache
 def _rel_bias_score_mod(rel_extent: int, dense: bool) -> Callable:
     """score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
@@ -350,6 +378,9 @@ def flash_attn_varlen_func(
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
         scales=scales,
+        disable_scheduler_metadata=_skip_split_metadata(
+            q=q, qv=qv, max_seqlen_q=max_seqlen_q, num_splits=num_splits
+        ),
         **out_kwargs,
     )
     # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
