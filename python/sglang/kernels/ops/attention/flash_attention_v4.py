@@ -289,11 +289,53 @@ def flash_attn_varlen_func(
         score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
         aux_tensors = [rel_bias]
     if sfq is not None or sfk is not None or sfv is not None:
-        raise NotImplementedError(
-            "FA4 beta43 sync trial: MXFP8 block scales (sfq/sfk/sfv) are not "
-            "wired; upstream BlockScales support only dense, unpaged, unsplit "
-            "flash_attn_func."
+        # Legacy arm: MXFP8 block scales on SGLang's call shape (paged KV, varlen Q,
+        # split KV, V dequant) are served by the frozen pre-sync kernels kept in
+        # flash_attn/cute_legacy; upstream BlockScales cover dense attention only.
+        from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
         )
+
+        legacy_kwargs = {
+            name: value
+            for name, value in (
+                ("sfq", sfq),
+                ("sfk", sfk),
+                ("sfv", sfv),
+                ("q_descale", q_descale),
+                ("k_descale", k_descale),
+                ("v_descale", v_descale),
+                ("out", out),
+            )
+            if value is not None
+        }
+        result = _legacy_flash_attn_varlen_func(
+            q=_maybe_contiguous(q),
+            k=_maybe_contiguous(k),
+            v=_maybe_contiguous(v),
+            cu_seqlens_q=_maybe_contiguous(cu_seqlens_q),
+            cu_seqlens_k=_maybe_contiguous(cu_seqlens_k),
+            seqused_q=_maybe_contiguous(seqused_q),
+            seqused_k=_maybe_contiguous(seqused_k),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=_maybe_contiguous(page_table),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=(None, None) if window_size == (-1, -1) else window_size,
+            learnable_sink=sinks if learnable_sink is None else learnable_sink,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            mask_mod=mask_mod,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            return_lse=return_softmax_lse,
+            **legacy_kwargs,
+        )
+        if return_softmax_lse or not isinstance(result, tuple):
+            return result
+        return result[0]
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
 
