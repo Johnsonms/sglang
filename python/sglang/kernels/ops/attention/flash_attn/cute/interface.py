@@ -954,6 +954,10 @@ def _flash_attn_fwd(
             generic_heuristic=num_splits_heuristic,
         )
         num_splits = arch_forward_plan.num_splits
+    elif num_splits < 1 and is_batch_invariant():
+        # The heuristic's count shrinks as the batch grows, and a row combined from
+        # another number of splits has other bits.
+        num_splits = 1
     elif num_splits < 1:
         split_selector = num_splits_heuristic
         if arch // 10 == 9 and max_seqlen_q == 1:
