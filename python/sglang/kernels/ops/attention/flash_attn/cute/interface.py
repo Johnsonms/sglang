@@ -31,6 +31,7 @@ def get_jit_cache(name: str):
 
 _get_jit_cache = get_jit_cache
 from sglang.kernels.ops.attention.flash_attn.cute.testing import is_fake_mode
+from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import is_batch_invariant  # SGLang local change (B2)
 from sglang.kernels.ops.attention.flash_attn.cute.config import (
     BwdConfig,
     BwdHeuristicInputs,
@@ -1343,6 +1344,10 @@ def _flash_attn_fwd(
         tensormap_workspace is not None,
     )
 
+    batch_invariant = is_batch_invariant()  # SGLang local change (B2)
+    if batch_invariant:
+        compile_key += ("batch_invariant",)
+
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
@@ -1558,6 +1563,8 @@ def _flash_attn_fwd(
                 if use_swapab:
                     from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
                     fwd_cls = FlashAttentionForwardSm100SwapAB
+                elif batch_invariant:  # SGLang local change (B2)
+                    mxfp8_kwargs = dict(mxfp8_kwargs, batch_invariant=True)
                 fa_fwd = fwd_cls(
                     head_dim,
                     head_dim_v,

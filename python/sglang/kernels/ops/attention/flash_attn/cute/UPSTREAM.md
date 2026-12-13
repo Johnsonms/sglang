@@ -40,3 +40,4 @@ difference is a local change and is listed below.
 |---|---|---|
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels must go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`), which SGLang's AOT packaging reads |
 | `flash_fwd_mla_sm100.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent | `flash_attn_gqa_512` (dLLM hd512 GQA with K != V); upstream has hd512 only with K = V |
+| `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | `BlockInfo.batch_invariant`, passed from `batch_invariance.is_batch_invariant()` to the generic SM100 forward and added to its compile key | Deterministic inference (`set_batch_invariant`): a row's bits must not depend on how many query rows share the pass. Not passed to the SwapAB decode kernel or the MLA kernels |
