@@ -86,7 +86,13 @@ def _mxfp8_block_scales(
     # interleaved 512-byte chunk per page and head, (num_pages, heads, 32, 4, 4).
     def row_scales(sf, x, paged):
         # Already in the operand's layout (what the pools hand out): pass it through.
-        if sf is None or sf.dim() == x.dim() or (paged and sf.dim() == 5):
+        # Anything else with the same scales, such as (tokens, 1, heads * blocks), is
+        # viewed in that layout; the kernel entry checks the full shape.
+        if (
+            sf is None
+            or (sf.dim() == x.dim() and sf.shape[-1] == blocks)
+            or (paged and sf.dim() == 5)
+        ):
             return sf
         return sf.reshape(*x.shape[:-1], blocks)
 
