@@ -1,0 +1,41 @@
+# Upstream provenance
+
+This directory is a copy of `flash_attn/cute` (FlashAttention-4, CuTe DSL) from
+https://github.com/Dao-AILab/flash-attention.
+
+| | |
+|---|---|
+| Upstream tag | `fa4-v4.0.0.beta43` |
+| Upstream commit | `c3d14b2d2a112236824c13106848dbfb73d10087` |
+| Previous base | `fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a` (2026-06-10, one commit after `fa4-v4.0.0.beta17`), never synced before |
+
+## What is copied
+
+51 of the 58 upstream `.py` files: the 29 that SGLang already had plus the 22 that
+`interface.py` needs for its imports to resolve (`config.py`, `compat.py`, the
+backward kernels, the decode and 1-CTA MLA kernels, `cache_utils.py`, ...).
+Not copied (nothing imports them): `autotune.py`, `bench_utils.py`, `benchmark.py`,
+`benchmark_flash_attention_fp8.py`, `blockscaled_utils.py`,
+`compute_block_sparsity.py`, `sm90_config_search.py`.
+`sm100_hd256_2cta_fmha_forward.py` is gone because upstream deleted it (hd256 is
+served by the generic SM100 forward).
+
+The only edit to the copied files is the import path:
+
+```
+sed -E 's/^(\s*)(from|import) flash_attn\.cute\b/\1\2 sglang.kernels.ops.attention.flash_attn.cute/'
+```
+
+Reversing that `sed` on a copied file gives the upstream bytes. Any other
+difference is a local change and is listed below.
+
+## SGLang-only files
+
+`shearing_bias.py`, `cu_blocks_kernels.py`, `batch_invariance.py`,
+`flash_fwd_sm100_bias_decode.py`.
+
+## Local changes to copied files
+
+| File | Change | Why |
+|---|---|---|
+| (none yet) | | |
