@@ -170,5 +170,44 @@ def test_fa4_matches_mxfp8_and_bf16_references(
         torch.testing.assert_close(outputs[0], expected, atol=3e-3, rtol=3e-3)
 
 
+@pytest.mark.parametrize("window", [-1, 127], ids=["full", "swa128"])
+@pytest.mark.parametrize("query_tokens", [1, 129])
+def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
+    """Dense MXFP8 Q / K with BF16 V: per-token scales reach the block-scaled QK kernel."""
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
+    from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
+
+    torch.manual_seed(7)
+    batch, keys, kv_heads, group = 2, 3 * PS, 2, 6
+    q = to_mxfp8(
+        torch.randn(
+            batch, query_tokens, kv_heads * group, HD, device="cuda", dtype=torch.bfloat16
+        )
+    )
+    k = to_mxfp8(
+        torch.randn(batch, keys, kv_heads, HD, device="cuda", dtype=torch.bfloat16)
+    )
+    v = torch.randn(batch, keys, kv_heads, HD, device="cuda", dtype=torch.bfloat16)
+
+    def dequantize(x):
+        scale = torch.exp2(x.scale.view(torch.uint8).float() - 127)
+        return (
+            x.data.view(torch.float8_e4m3fn).float()
+            * scale.repeat_interleave(32, dim=-1)
+        ).bfloat16()
+
+    kwargs = dict(causal=True, window_size=(window, 0), pack_gqa=False, num_splits=1)
+    out = flash_attn_varlen_func(
+        q=q.data,
+        k=k.data,
+        v=v,
+        sfq=q.scale.view(torch.float8_e8m0fnu),
+        sfk=k.scale.view(torch.float8_e8m0fnu),
+        **kwargs,
+    )
+    reference = flash_attn_varlen_func(q=dequantize(q), k=dequantize(k), v=v, **kwargs)
+    torch.testing.assert_close(out.float(), reference.float(), atol=3e-3, rtol=3e-3)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

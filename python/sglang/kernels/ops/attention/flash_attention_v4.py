@@ -10,6 +10,9 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 try:
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        BlockScales as _BlockScales,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
         TensorwiseScales as _TensorwiseScales,
     )
     from sglang.kernels.ops.attention.flash_attn.cute.interface import (
@@ -29,6 +32,46 @@ def is_flash_attention_v4_available() -> bool:
 @lru_cache(maxsize=None)
 def _is_sm100_family(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+
+
+def _interleave_block_scales(sf: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Per-token MXFP8 scales in the layout the block-scaled MMA reads.
+
+    sf holds one UE8M0 scale per 32 head-dim elements of x, in x's own layout
+    (batch, seqlen, heads, head_dim // 32). The kernel reads 512 scales per
+    (batch, head, 128-token tile): token t of a tile and block j at byte
+    16 * (t % 32) + 4 * (t // 32) + j. A buffer that is already in that layout
+    (any other shape) is passed through.
+    """
+    batch, seqlen, heads, head_dim = x.shape
+    blocks = head_dim // 32
+    if sf.shape != (batch, seqlen, heads, blocks):
+        return sf
+    tiles = -(-seqlen // 128)
+    sf = sf.contiguous().view(torch.uint8).permute(0, 2, 1, 3)
+    # Padding tokens and blocks get scale 2^0.
+    sf = F.pad(sf, (0, 4 - blocks, 0, tiles * 128 - seqlen), value=127)
+    sf = sf.reshape(batch, heads, tiles, 4, 32, 4).permute(0, 1, 2, 4, 3, 5)
+    return sf.contiguous().view(torch.float8_e8m0fnu)
+
+
+def _mxfp8_block_scales(q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, page_table):
+    """BlockScales for MXFP8 Q / K (one UE8M0 scale per token per 32 head-dim elements)."""
+    if sfq is None or sfk is None:
+        raise ValueError("MXFP8 block scales need both sfq and sfk")
+    if sfv is not None:
+        # V is scaled per token along the head dimension. The kernel's block-scaled
+        # PV takes scales along the key axis, so it cannot read this format.
+        raise NotImplementedError(
+            "MXFP8 V with per-token head-dim scales (sfv) is not supported"
+        )
+    if page_table is not None or cu_seqlens_q is not None or cu_seqlens_k is not None:
+        raise NotImplementedError(
+            "MXFP8 block scales support only dense, unpaged attention"
+        )
+    return _BlockScales(
+        q=_interleave_block_scales(sfq, q), k=_interleave_block_scales(sfk, k)
+    )
 
 
 def _skip_split_metadata(
@@ -327,11 +370,10 @@ def flash_attn_varlen_func(
             )
         score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
         aux_tensors = [rel_bias]
+    block_scales = None
     if sfq is not None or sfk is not None or sfv is not None:
-        raise NotImplementedError(
-            "FA4 beta43 sync trial: MXFP8 block scales (sfq/sfk/sfv) are not "
-            "wired; upstream BlockScales support only dense, unpaged, unsplit "
-            "flash_attn_func."
+        block_scales = _mxfp8_block_scales(
+            q, k, v, sfq, sfk, sfv, cu_seqlens_q, cu_seqlens_k, page_table
         )
     if out is not None and out.stride(-1) != 1:
         raise ValueError("out must have stride 1 in the last dimension")
@@ -354,8 +396,10 @@ def flash_attn_varlen_func(
         window_size = (None, None)
 
     # Upstream takes the per-(batch, kv_head) FP8 descales as one typed argument.
-    scales = None
+    scales = block_scales
     if q_descale is not None or k_descale is not None or v_descale is not None:
+        if block_scales is not None:
+            raise ValueError("MXFP8 block scales exclude per-tensor FP8 descales")
         scales = _TensorwiseScales(q=q_descale, k=k_descale, v=v_descale)
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
@@ -365,7 +409,9 @@ def flash_attn_varlen_func(
     # kernel writes its own 16-bit output here and it is cast into out afterwards
     # (the FP32 precision of the old path is lost).
     cast_out = None
-    if out_kwargs and out.dtype != v.dtype:
+    # MXFP8 Q / K produce BF16 output.
+    kernel_out_dtype = torch.bfloat16 if block_scales is not None else v.dtype
+    if out_kwargs and out.dtype != kernel_out_dtype:
         cast_out, out_kwargs = out, {}
     # The upstream public flash_attn_varlen_func has no out= (upstream PR 3224 is
     # open) and wraps the call in an autograd Function. SGLang is forward-only, so
