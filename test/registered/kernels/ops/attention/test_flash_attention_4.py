@@ -21,13 +21,8 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     make_image_mask_mod,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import (
-    clear_shear_bias_workspace,
-)
 from sglang.kernels.ops.attention.flash_attn.cute.interface import (
     _flash_attn_fwd,
-    _shear_bias_empty,
-    _shear_bias_workspace,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.testing import (
     construct_chunk_mask,
@@ -48,6 +43,16 @@ skip_condition = torch.cuda.get_device_capability() < (10, 0)
 
 
 def test_shear_bias_workspace_is_stream_local_and_clearable():
+    # TRIAL (fa4-v4.0.0.beta43 sync): the sheared-bias workspace is not
+    # re-attached to the upstream interface, so this import fails.
+    from sglang.kernels.ops.attention.flash_attn.cute import (
+        clear_shear_bias_workspace,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _shear_bias_empty,
+        _shear_bias_workspace,
+    )
+
     clear_shear_bias_workspace()
     stream_a = torch.cuda.Stream()
     stream_b = torch.cuda.Stream()
