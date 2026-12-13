@@ -212,7 +212,10 @@ def test_fa4_dense_mxfp8_qk_matches_bf16_reference(query_tokens, window):
 @pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])
 @pytest.mark.parametrize("window", [-1, 127], ids=["full", "swa128"])
 @pytest.mark.parametrize("query_tokens", [(1,), (129,), (129, 5, 300)])
-def test_fa4_paged_mxfp8_qk_matches_bf16_reference(query_tokens, window, pack_gqa):
+@pytest.mark.parametrize("num_splits", [1, 4], ids=["unsplit", "split4"])
+def test_fa4_paged_mxfp8_qk_matches_bf16_reference(
+    num_splits, query_tokens, window, pack_gqa
+):
     """Paged MXFP8 K, varlen MXFP8 Q, BF16 V: the kernel reads the per-token scales."""
     from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_varlen_func
     from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
@@ -258,7 +261,7 @@ def test_fa4_paged_mxfp8_qk_matches_bf16_reference(query_tokens, window, pack_gq
         causal=True,
         window_size=(window, 0),
         pack_gqa=pack_gqa,
-        num_splits=1,
+        num_splits=num_splits,
     )
     out = flash_attn_varlen_func(
         q=q.data,
