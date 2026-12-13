@@ -18,7 +18,18 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32
 from quack.compile_utils import make_fake_tensor as fake_tensor
-from sglang.kernels.ops.attention.flash_attn.cute.cache_utils import get_jit_cache
+# SGLang local change (B8): compiled kernels go to SGLang's persistent JIT cache
+# (SGLANG_CUTE_AOT_CACHE_DIR), not to upstream's cache_utils.
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache as _sglang_get_jit_cache
+
+
+def get_jit_cache(name: str):
+    return _sglang_get_jit_cache(
+        name, source_paths=(os.path.dirname(os.path.abspath(__file__)),), enable_tvm_ffi=True
+    )
+
+
+_get_jit_cache = get_jit_cache
 from sglang.kernels.ops.attention.flash_attn.cute.testing import is_fake_mode
 from sglang.kernels.ops.attention.flash_attn.cute.config import (
     BwdConfig,

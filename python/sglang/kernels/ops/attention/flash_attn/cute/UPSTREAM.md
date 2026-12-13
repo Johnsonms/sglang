@@ -38,4 +38,4 @@ difference is a local change and is listed below.
 
 | File | Change | Why |
 |---|---|---|
-| (none yet) | | |
+| `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels must go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`), which SGLang's AOT packaging reads |
