@@ -316,6 +316,7 @@ def flash_attn_varlen_func(
         ) from _flash_attn_import_error
 
     # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
+    score_mod_window = None
     if rel_bias is not None:
         # Apply the bias through score_mod / aux_tensors (same result up to rounding,
         # slower on long rows) until the forward has a relative-bias kernel.
@@ -326,6 +327,14 @@ def flash_attn_varlen_func(
             )
         score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
         aux_tensors = [rel_bias]
+        # The bias is zero unless 0 <= q_pos - k_pos < rel_extent, so the score_mod is the
+        # identity outside that window and the forward may skip it on blocks beyond it.
+        # Not passed when the causal attention window already lies inside it: nothing to
+        # skip, and the split block loop costs ~20% on SM90 (local layers, W = extent - 1).
+        rel_extent = rel_bias.shape[-1]
+        left = window_size[0]
+        if not (causal and left is not None and 0 <= left < rel_extent):
+            score_mod_window = (rel_extent - 1, 0)
         if pack_gqa is False and _rel_bias_decode_packs(
             q=q, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q
         ):
@@ -392,6 +401,7 @@ def flash_attn_varlen_func(
         pack_gqa=pack_gqa,
         mask_mod=mask_mod,
         score_mod=score_mod,
+        score_mod_window=score_mod_window,
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
         scales=scales,

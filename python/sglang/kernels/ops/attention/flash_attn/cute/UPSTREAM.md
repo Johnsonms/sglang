@@ -56,6 +56,7 @@ old `interface.py`. Nothing imports them after the copy.
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
 | `flash_fwd_sm90.py`, `config.py`, `interface.py` | SM90 head_dim 512 (two MMA warpgroups along N, 64x64 tile, one K/V stage); automatic split count with a conservative decode policy | Upstream SM90 stops at head_dim 256 and keeps one split |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `named_barrier.py`, `utils.py`, `interface.py` | SM90 FP8 e4m3 K/V with FP16 / BF16 Q at head_dim 256 / 512: tiles staged in FP8 and cast to FP16 in the kernel | Upstream needs one dtype for q, k, v; SM90 has no FP8 MMA path here |
+| `flash_fwd_sm90.py`, `flash_fwd_sm100.py`, `interface.py` | `score_mod_window=(left, right)`: the caller promises the `score_mod` is the identity outside that window (`window_size` convention); blocks fully outside it only apply the softmax scale. Ignored with block sparsity and by the SM100 SwapAB kernel; in the compile key | With a `score_mod` on every block, relative-bias prefill, extend and decode on SM90 take up to 1.8x the time of the old sheared kernel on full-attention layers; with the window, 0.77-1.05x. Proposed upstream; drop this row once upstream FA4 has the argument |
 
 ### Batch-invariant mode
 
@@ -79,7 +80,8 @@ Test: `test_flash_attention_4_batch_invariance.py`.
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
+- `rel_bias` is served through `score_mod` / `aux_tensors` with `score_mod_window=(E - 1, 0)`, E being the bias
+  extent, unless a causal attention window already lies inside it; pre-sheared bias raises `NotImplementedError`.
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
@@ -99,10 +101,11 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 
 | File | Lines + / - |
 |---|---|
-| `interface.py` | 162 / 31 |
-| `flash_fwd_sm90.py` | 842 / 100 |
+| `interface.py` | 185 / 31 |
+| `flash_fwd_sm90.py` | 892 / 103 |
 | `flash_fwd.py` | 76 / 26 |
 | `config.py` | 63 / 7 |
+| `flash_fwd_sm100.py` | 61 / 12 |
 | `block_sparse_utils.py` | 34 / 2 |
 | `flash_fwd_mla_sm100.py` | 34 / 6 |
 | `pack_gqa.py` | 30 / 0 |
@@ -110,5 +113,4 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 | `flash_fwd_combine.py` | 9 / 2 |
 | `named_barrier.py` | 9 / 0 |
 | `block_info.py` | 6 / 0 |
-| `flash_fwd_sm100.py` | 3 / 0 |
 | `pyproject.toml` | 3 / 3 |

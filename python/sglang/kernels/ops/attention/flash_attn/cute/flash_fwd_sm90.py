@@ -2,7 +2,7 @@
 # SM90 (Hopper) forward pass for flash attention, extracted from flash_fwd.py.
 
 from types import SimpleNamespace
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Tuple
 from functools import partial
 
 import cuda.bindings.driver as cuda
@@ -61,9 +61,14 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         is_split_kv: bool = False,
         registers: Sm90Registers,
         fp8_kv_dequant: bool = False,
+        score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        # (left, right) like window_size: the caller promises score_mod is the identity outside
+        # this window, so interior K/V blocks outside it skip score_mod (see score_mod_n_blocks).
+        assert score_mod_window is None or self.score_mod is not None
+        self.score_mod_window = score_mod_window
         # SplitKV: O is (num_splits, ...) fp32 partials and LSE is (num_splits, ...); the
         # caller merges them with the combine kernel.
         self.is_split_kv = is_split_kv
@@ -1565,6 +1570,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             process_first_half_block_tile = partial(process_first_half_block, softmax=softmax_tile)
             process_last_half_block_tile = partial(process_last_half_block, softmax=softmax_tile)
             n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block, split_idx)
+            if const_expr(self.score_mod_window is not None):
+                score_scale_fn = partial(self.apply_softmax_scale, softmax_scale=softmax_scale_tile)
+                window_n_block_min, window_n_block_max = self.score_mod_n_blocks(seqlen, m_block)
             # Sparse always loads Q, even when the KV list is empty.
             q_loaded = const_expr(self.use_block_sparsity) or n_block_min < n_block_max
             if q_loaded:
@@ -1624,8 +1632,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 )
                 # if cute.arch.thread_idx()[0] == 128: cute.printf("n_block_min_before_local_mask = {}, n_block_min = {}", n_block_min_before_local_mask, n_block_min)
                 for n_tile in cutlass.range(n_block_max - n_block_min_before_local_mask, unroll=1):
-                    kv_consumer_state = mma_one_n_block(
-                        kv_consumer_state,
+                    interior_block = partial(
+                        mma_one_n_block,
                         n_block=n_block_max - 1 - n_tile,
                         seqlen=seqlen,
                         mma_pv_fn=partial(mma_pv_fn, zero_init=not O_should_accumulate),
@@ -1633,6 +1641,16 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         if const_expr(self.mask_mod is not None)
                         else None,
                     )
+                    if const_expr(self.score_mod_window is None):
+                        kv_consumer_state = interior_block(kv_consumer_state)
+                    else:
+                        n_block = n_block_max - 1 - n_tile
+                        if n_block >= window_n_block_min and n_block < window_n_block_max:
+                            kv_consumer_state = interior_block(kv_consumer_state)
+                        else:
+                            kv_consumer_state = interior_block(
+                                kv_consumer_state, score_mod_fn=score_scale_fn
+                            )
                     O_should_accumulate = True
                 # Separate iterations with local masking on the left
                 if const_expr(self.is_local and block_info.window_size_left is not None):
@@ -2270,6 +2288,35 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     barrier_id=int(NamedBarrierFwd.WarpSchedulerWG1),
                     number_of_threads=2 * self.num_threads_per_warp_group,
                 )
+
+    @cute.jit
+    def score_mod_n_blocks(self, seqlen: SeqlenInfoQK, m_block: Int32):
+        """[min, max) of the N blocks that meet score_mod_window for this M block.
+
+        Same geometry as BlockInfo's local window (bottom-right aligned query positions).
+        """
+        window_left, window_right = self.score_mod_window
+        offset = seqlen.seqlen_k - seqlen.seqlen_q
+        m_idx_min = m_block * self.tile_m
+        m_idx_max = (m_block + 1) * self.tile_m
+        if const_expr(self.pack_gqa):
+            m_idx_min = m_idx_min // self.qhead_per_kvhead
+            m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead)
+        n_block_min = Int32(0)
+        if const_expr(window_left is not None):
+            n_block_min = cutlass.max((m_idx_min + offset - window_left) // self.tile_n, 0)
+        n_block_max = cute.ceil_div(seqlen.seqlen_k, self.tile_n)
+        if const_expr(window_right is not None):
+            n_block_max = cutlass.min(
+                n_block_max, cute.ceil_div(m_idx_max + offset + window_right, self.tile_n)
+            )
+        return n_block_min, n_block_max
+
+    @cute.jit
+    def apply_softmax_scale(self, acc_S, n_block, seqlen, softmax_scale):
+        """Outside score_mod_window score_mod is the identity, but the softmax scale it is
+        applied after (compute_softmax_scale_log2) still is."""
+        acc_S.store(acc_S.load() * softmax_scale)
 
     @cute.jit
     def apply_score_mod(
