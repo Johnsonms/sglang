@@ -4403,8 +4403,10 @@ class FlashAttentionForwardSm100:
             if const_expr(self.uneven_kv_smem):
                 sX_cur = self.offset_kv_smem(sX_cur, stage, phase ^ 1)
             if const_expr(load_v_dequant_fn is not None):
-                # Plain stores; each thread's arrival below follows them.
+                # Plain stores, read by the PV MMA through the async proxy: fence them before
+                # this thread's arrival below.
                 load_v_dequant_fn(block, sX_cur)
+                cute.arch.fence_view_async_shared()
             else:
                 paged_kv_manager.load_KV(block, sX_cur, K_or_V)
             cute.arch.cp_async_commit_group()
@@ -4475,10 +4477,12 @@ class FlashAttentionForwardSm100:
         these scales; the load threads apply them instead, each to whole key rows (global
         load, convert, shared store). Keys at or past seqlen_k are stored as zero.
         """
-        vec = 16
-        assert self.n_block_size % num_threads == 0 and self.head_dim_v_padded % 32 == 0
+        sf_vec, vec = 32, 8
+        assert self.n_block_size % num_threads == 0 and self.head_dim_v_padded % sf_vec == 0
         sV_rows = paged_kv_manager._flatten_smem_sm100(sV, "V")  # (keys, head_dim_v)
-        raw = cute.make_rmem_tensor(vec, mV.element_type)
+        # One scale block of a key row: 32 E4M3 bytes in (two 16-byte loads issued together),
+        # four 16-byte BF16 groups out.
+        raw = cute.make_rmem_tensor(sf_vec, mV.element_type)
         val = cute.make_rmem_tensor(vec, cutlass.BFloat16)
         scale = cute.make_rmem_tensor(vec, cutlass.BFloat16)
         # Explicit aliases: (two packed UE8M0 scales) x 2 in, (two packed BF16) x 2 out.
@@ -4504,20 +4508,37 @@ class FlashAttentionForwardSm100:
                 for j in cutlass.range_constexpr(2):
                     scale_words[j] = utils.cvt_bf16x2_ue8m0x2(sf_halves[j])
                 v_row = utils.elem_pointer(mV, (0, page_offset, page)).toint()
-                for c in cutlass.range_constexpr(self.head_dim_v_padded // vec):
-                    v_ptr = cute.make_ptr(
-                        mV.element_type, v_row + c * vec, cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    cute.autovec_copy(cute.make_tensor(v_ptr, cute.make_layout(vec)), raw)
-                    val.store(raw.load().to(Float32).to(cutlass.BFloat16))
-                    scale.fill(scales_bf16[c * vec // 32])
-                    val.store(val.load() * scale.load())
-                    for e in cutlass.range_constexpr(vec):
-                        sV_rows[row, c * vec + e] = val[e]
+                for j in cutlass.range_constexpr(self.head_dim_v_padded // sf_vec):
+                    for h in cutlass.range_constexpr(sf_vec // 16):
+                        v_ptr = cute.make_ptr(
+                            mV.element_type, v_row + j * sf_vec + h * 16,
+                            cute.AddressSpace.gmem, assumed_align=16,
+                        )
+                        cute.autovec_copy(
+                            cute.make_tensor(v_ptr, cute.make_layout(16)),
+                            cute.make_tensor(raw.iterator + h * 16, cute.make_layout(16)),
+                        )
+                    scale.fill(scales_bf16[j])
+                    for g in cutlass.range_constexpr(sf_vec // vec):
+                        raw_g = cute.make_tensor(raw.iterator + g * vec, cute.make_layout(vec))
+                        val.store(raw_g.load().to(Float32).to(cutlass.BFloat16))
+                        val.store(val.load() * scale.load())
+                        cute.autovec_copy(
+                            val,
+                            cute.make_tensor(
+                                utils.elem_pointer(sV_rows, (row, j * sf_vec + g * vec)),
+                                cute.make_layout(vec),
+                            ),
+                        )
             else:
-                for d in cutlass.range_constexpr(self.head_dim_v_padded):
-                    sV_rows[row, d] = cutlass.BFloat16(0.0)
+                val.fill(cutlass.BFloat16(0.0))
+                for g in cutlass.range_constexpr(self.head_dim_v_padded // vec):
+                    cute.autovec_copy(
+                        val,
+                        cute.make_tensor(
+                            utils.elem_pointer(sV_rows, (row, g * vec)), cute.make_layout(vec)
+                        ),
+                    )
 
     @cute.jit
     def sm_stats_commit(
