@@ -83,3 +83,6 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
+- Relative-bias decode on the SM100 family leaves `pack_gqa` to FA4 instead of the callers'
+  `pack_gqa=False`: the SwapAB kernel where it accepts the call, otherwise the standard kernel,
+  which FA4 may run with packed GQA.
