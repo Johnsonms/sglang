@@ -240,6 +240,9 @@ def _get_fwd_inputs(
     )
 
 
+_fwd_config_memo: dict = {}  # SGLang local change: see _get_fwd_config
+
+
 def _get_fwd_config(
     *, config: FwdConfig | MlaFwdConfig | None, pack_gqa: bool | None, arch: int,
     dtype: torch.dtype, num_splits: int, seqlen_q: int | None,
@@ -258,6 +261,21 @@ def _get_fwd_config(
     the tile/MMA requests; _get_fwd_inputs adds the env knobs. mla holds the qv-only facts and
     selects the MLA policy.
     """
+    # SGLang local change: an automatic selection without qv, block sparsity or caller metadata
+    # depends on the host values below only (the environment knobs are still read per call),
+    # so a repeated call shape (every decode step) reuses it instead of rebuilding the inputs.
+    memo_key = None
+    if config is None and mla is None and block_sparse_tensors is None and scheduler_metadata is None:
+        memo_key = (
+            pack_gqa, arch, dtype, num_splits, seqlen_q, cu_seqlens_q is not None,
+            cu_seqlens_k is not None, seqused_q is not None, seqused_k is not None,
+            is_batch_invariant(), utils._get_disable_2cta_default(is_fwd=True),
+            utils._get_disable_s_ping_pong_default(), utils._get_sm100_backend_override(),
+            *fields.items(),
+        )
+        selected = _fwd_config_memo.get(memo_key)
+        if selected is not None:
+            return selected
     sparse_head_dim = 0 if block_sparse_tensors is not None and block_sparse_tensors.cu_total_m_blocks is not None else 1
     inputs = _get_fwd_inputs(
         **fields, device_arch=arch, dtype=dtype, num_splits=num_splits, pack_gqa=pack_gqa,
@@ -297,7 +315,12 @@ def _get_fwd_config(
     else:
         select, validate, config_type = select_fwd_config, validate_fwd_config, FwdConfig
     if config is None:
-        return select(inputs), inputs
+        selected = select(inputs), inputs
+        if memo_key is not None:
+            if len(_fwd_config_memo) >= 1024:
+                _fwd_config_memo.clear()
+            _fwd_config_memo[memo_key] = selected
+        return selected
     if not isinstance(config, config_type):
         raise ValueError(
             f"config must be a {config_type.__name__} {'with' if mla else 'without'} qv, "
