@@ -1,8 +1,9 @@
 """Relative-bias prefill through the vendored forward's rel_bias keyword.
 
 On SM100 / SM103 a call with more than one query row per sequence stages the bias band
-through shared memory and adds it in the kernel. It must give the bits of the same bias as a
-plain score_mod (no window, no staging) and match an FP32 reference.
+through shared memory and adds it in the kernel; SM90 skips score_mod outside the window.
+Either must give the bits of the same bias as a plain score_mod (no window, no staging) and
+match an FP32 reference.
 """
 
 import sys
@@ -12,11 +13,12 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="Requires an SM100-family GPU",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="Requires an SM90 or SM100-family GPU",
 )
 
 PAGE_SIZE, HEADS, KV_HEADS, HEAD_DIM = 128, 48, 8, 128
