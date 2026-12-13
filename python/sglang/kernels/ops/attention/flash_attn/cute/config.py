@@ -1933,8 +1933,8 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
                 else num_splits_heuristic
             )
             num_splits = split_selector(total_mblocks, inputs.num_sms, num_n_blocks, 128)
-    elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM90 and SM100/SM110 split automatically, and MXFP8 forward is unsplit.
+    elif not is_sm100_family or sm100_native_pv(inputs):
+        # Only SM90 and SM100/SM110 split automatically, and native MXFP8 PV is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
