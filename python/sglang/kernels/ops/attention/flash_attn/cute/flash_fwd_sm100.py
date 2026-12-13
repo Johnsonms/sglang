@@ -4450,6 +4450,8 @@ class FlashAttentionForwardSm100:
                         cute.recast_ptr(sf_ptr, dtype=Int32), cute.make_layout(1)
                     )[0]
                 sSF_words[tidx * 4 + i, stage] = word
+            # tcgen05.cp reads the chunk through the async proxy; fence the stores for it.
+            cute.arch.fence_view_async_shared()
 
     @cute.jit
     def load_V_dequant(
