@@ -180,7 +180,8 @@ def test_prefill_and_batch_invariant_mode_keep_the_pin(routes, monkeypatch):
     from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
 
     monkeypatch.delenv("FLASH_ATTENTION_SM100_BACKEND", raising=False)
-    q, k, v, kwargs = _decode_inputs(1024, rows_per_request=2)
+    # Extent 1000 keeps the two-row call off the frozen copy (it needs a multiple of 128).
+    q, k, v, kwargs = _decode_inputs(1000, rows_per_request=2)
     _call(q, k, v, kwargs, None)
     q, k, v, kwargs = _decode_inputs(1024)
     previous = batch_invariance.is_batch_invariant()
