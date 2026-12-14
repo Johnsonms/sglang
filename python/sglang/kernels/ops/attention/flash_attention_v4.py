@@ -81,6 +81,34 @@ def _is_sm90(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
 
 
+@lru_cache(maxsize=None)
+def _is_sm12x(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
+
+
+# The calls main's interface serves from the fa4_sm120 plan cache (try_cached_varlen):
+# varlen, one split, no LSE and no score_mod, mask, bias, page table or scales.
+def _sm12x_plain_varlen(
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    num_splits: int,
+    softcap: Optional[float],
+    return_softmax_lse: bool,
+    optional_inputs: Tuple[Optional[object], ...],
+) -> bool:
+    return (
+        _is_sm12x(q.device)
+        and cu_seqlens_q is not None
+        and cu_seqlens_k is not None
+        and num_splits == 1
+        and softcap in (None, 0.0)
+        and not return_softmax_lse
+        and all(value is None for value in optional_inputs)
+    )
+
+
 # The old sheared-bias kernel asserts a 128 x 128 tile (SM90: 96 < head_dim <= 128; SM100:
 # head_dim == head_dim_v), an extent that is a multiple of 128, and with packed GQA
 # (the default for a group above 1) a group that divides 128.
@@ -449,7 +477,33 @@ def flash_attn_varlen_func(
             score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
             aux_tensors = [rel_bias]
             rel_bias = None
-    if has_block_scales or legacy_rel_bias:
+    # SM12x plain varlen calls stay on main's route: the copy's interface serves them with
+    # the fa4_sm120 kernels, which the synced interface does not call.
+    sm12x_plain_varlen = _sm12x_plain_varlen(
+        q=q,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        num_splits=num_splits,
+        softcap=softcap,
+        return_softmax_lse=return_softmax_lse,
+        optional_inputs=(
+            qv,
+            seqused_q,
+            seqused_k,
+            page_table,
+            score_mod,
+            mask_mod,
+            aux_tensors,
+            q_descale,
+            k_descale,
+            v_descale,
+            rel_bias,
+            sfq,
+            sfk,
+            sfv,
+        ),
+    )
+    if has_block_scales or legacy_rel_bias or sm12x_plain_varlen:
         from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
             flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
         )

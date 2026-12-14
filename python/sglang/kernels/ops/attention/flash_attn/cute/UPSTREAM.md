@@ -148,9 +148,11 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - Relative-bias decode on SM100 / SM103 (major 10), outside batch-invariant mode, leaves
   `pack_gqa` to FA4 for an explicit `pack_gqa=False`: the SwapAB kernel where it accepts the
   call, otherwise the standard kernel, which FA4 may run with packed GQA.
-- The frozen copy imports the `fa4_sm120` bridge, as main does; the bridge runs on this
-  directory's (synced) classes. The route sends `rel_bias` to the copy on major 9 / 10 / 11
-  only, so an SM120 call reaches the copy, and through it the bridge, only with block scales.
+- The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
+  copy's classes (the synced base classes no longer take its constructor arguments). This
+  directory's interface does not call the bridge, so on SM12x a plain varlen call (one split,
+  no LSE, score_mod, mask, bias, page table or scales) goes to the copy, which serves it with
+  the `fa4_sm120` kernels as main does. Other SM12x calls reach the copy only with block scales.
 
 ## Lines changed per copied file
 
