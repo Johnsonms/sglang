@@ -11,6 +11,9 @@ up per call. A miss runs the original function, so a hit returns what it would h
 from __future__ import annotations
 
 import dataclasses
+import dis
+import inspect
+import logging
 import os
 from types import ModuleType
 
@@ -19,7 +22,10 @@ _MAX_ENTRIES = 4096
 # _get_fwd_config reads these tensors by presence only (has_cu_seqlens_q and so on).
 _PRESENCE_ARGS = ("cu_seqlens_q", "cu_seqlens_k", "seqused_q", "seqused_k")
 
-_installed = False
+# Set on the interface module, so a reload of this module does not install twice.
+_INSTALLED_MARK = "_sglang_fa4_host_cache_installed"
+
+logger = logging.getLogger(__name__)
 
 
 def make_cached_get_fwd_config(*, get_fwd_config, fa_utils, is_batch_invariant):
@@ -100,14 +106,57 @@ def make_cached_replace(*, replace):
     return cached_replace
 
 
+# Module globals of the vendored interface that _flash_attn_fwd must look up per call.
+_REBOUND_NAMES = ("_get_fwd_config", "replace")
+
+
+def check_interface(interface: ModuleType) -> None:
+    """Raise if a synced interface no longer has the names install() rebinds."""
+    problems = []
+    # unwrap: an interface this module already rebound still passes.
+    get_fwd_config = inspect.unwrap(interface.__dict__.get("_get_fwd_config"))
+    if not callable(get_fwd_config):
+        problems.append("it has no function _get_fwd_config")
+    if inspect.unwrap(interface.__dict__.get("replace")) is not dataclasses.replace:
+        problems.append("its module global replace is not dataclasses.replace")
+    fwd = interface.__dict__.get("_flash_attn_fwd")
+    if fwd is None:
+        problems.append("it has no function _flash_attn_fwd")
+    else:
+        # Global loads only: an attribute such as dataclasses.replace has the same name.
+        loads = {
+            ins.argval
+            for ins in dis.get_instructions(fwd)
+            if ins.opname == "LOAD_GLOBAL"
+        }
+        missing = [n for n in _REBOUND_NAMES if n not in loads]
+        if missing:
+            problems.append(f"_flash_attn_fwd no longer reads the globals {missing}")
+    if problems:
+        raise RuntimeError(
+            "the vendored FA4 interface does not match the host cache: "
+            + "; ".join(problems)
+            + ". Update flash_attention_v4_host_cache.py for the synced interface."
+        )
+
+
+def is_installed(interface: ModuleType) -> bool:
+    return interface.__dict__.get(_INSTALLED_MARK, False)
+
+
 def install(interface: ModuleType) -> bool:
     """Rebind the interface's _get_fwd_config and replace once; return whether active."""
-    global _installed
-    if _installed:
+    if is_installed(interface):
         return True
     from sglang.srt.environ import envs
 
     if envs.SGLANG_DISABLE_FA4_HOST_CACHE.get():
+        return False
+    try:
+        check_interface(interface)
+    except RuntimeError as e:
+        # The cache is optional: run uncached; the host-cache tests fail on the same check.
+        logger.warning("FA4 host cache is off: %s", e)
         return False
     from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
     from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
@@ -120,5 +169,5 @@ def install(interface: ModuleType) -> bool:
         is_batch_invariant=is_batch_invariant,
     )
     interface.replace = make_cached_replace(replace=interface.replace)
-    _installed = True
+    setattr(interface, _INSTALLED_MARK, True)
     return True
