@@ -113,6 +113,18 @@ def _load_fa4_kernels(device_capability):
     return flash_attn_varlen_func, flash_attn_with_kvcache, policy
 
 
+def fa4_eager_decode_uses_graph_width(
+    fa_impl_ver: int, use_mla: bool, device_capability
+) -> bool:
+    """Whether eager normal decode builds its page table max_num_pages wide.
+
+    FA4 on the SM100 family sizes decode split-KV from the page table's width (its
+    KV capacity). CUDA-graph decode passes the full max_num_pages table, so eager
+    decode takes the same width to choose the same splits and round the same way.
+    """
+    return fa_impl_ver == 4 and not use_mla and device_capability[0] == 10
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -365,6 +377,9 @@ class FlashAttentionBackend(AttentionBackend):
         self._anchor_first_layer = {}
         device_capability = get_device_capability(current_device_index())
         self.device_capability = device_capability
+        self._fa4_decode_full_width = fa4_eager_decode_uses_graph_width(
+            self.fa_impl_ver, self.use_mla, device_capability
+        )
         if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
@@ -1488,7 +1503,12 @@ class FlashAttentionBackend(AttentionBackend):
                     torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
                 )
                 metadata.page_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
+                    forward_batch.req_pool_indices,
+                    : (
+                        self.max_kv_len
+                        if self._fa4_decode_full_width
+                        else metadata.max_seq_len_k
+                    ),
                 ]
 
                 if self.is_prefill_aware_swa and self.has_swa:
