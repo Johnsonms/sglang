@@ -1888,6 +1888,9 @@ class Envs:
     # for extend batches of at least MIN_TOKENS tokens (measured crossover 32-128).
     SGLANG_USE_QUACK_NVFP4_GATED_GEMM = EnvBool(False)
     SGLANG_QUACK_NVFP4_GATED_GEMM_MIN_TOKENS = EnvInt(128)
+    # Kernel for that path: "quack" (QuACK gemm_act) or "sglang_fused"
+    # (sglang.kernels nvfp4_gemm_swiglu_nvfp4_quant, keeps a second weight copy).
+    SGLANG_NVFP4_GATED_GEMM_IMPL = EnvStr("quack")
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 

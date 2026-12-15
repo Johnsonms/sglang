@@ -2282,6 +2282,9 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
 
             # Keep the Parameter objects alive so weight reload can refill
             # them and re-run this hook; free their storage in the meantime.
+            # A gated caller still runs the unfused GEMM below its gate.
+            if getattr(layer, "_keep_unfused_weight", False):
+                return
             layer.weight.data = torch.empty(
                 0, dtype=layer.weight.dtype, device=layer.weight.device
             )

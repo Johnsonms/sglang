@@ -119,6 +119,7 @@ class Qwen2MLP(nn.Module):
         self._down_input_scale_inv_1d = None
         # Set by maybe_enable_quack_nvfp4_gated; None keeps today's path.
         self._quack_nvfp4_gated_min_tokens = None
+        self._nvfp4_gated_impl = "quack"
 
     def forward(
         self,
