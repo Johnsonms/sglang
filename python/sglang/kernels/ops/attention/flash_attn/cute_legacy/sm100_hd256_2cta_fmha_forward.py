@@ -13,39 +13,39 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.utils import ClcDynamicPersistentTileScheduler
 
-from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm100 import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.flash_fwd_sm100 import (
     _TUNING_CONFIG,
     DescaleTensors,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.mask import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.mask import (
     Sm100FusedMask as FusedMask,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     SM100_TMEM_CAPACITY_COLUMNS,
     ClcState,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     Sm100FmhaClcDynamicTileScheduler as FmhaClcDynamicTileScheduler,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     Sm100FmhaClcDynamicTileSchedulerParams as FmhaClcDynamicTileSchedulerParams,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     Sm100FmhaStaticTileScheduler as FmhaStaticTileScheduler,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     Sm100FmhaStaticTileSchedulerParams as FmhaStaticTileSchedulerParams,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     compute_sm100_fmha_grid as compute_grid,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     compute_sm100_fmha_grid_clc as compute_grid_clc,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     make_sm100_thread_cooperative_group as make_thread_cooperative_group,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData, ex2_emulation_2
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData, ex2_emulation_2
 
 
 class BlackwellFusedMultiHeadAttentionForward:

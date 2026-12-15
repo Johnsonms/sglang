@@ -9,16 +9,16 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
 
-from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.copy_utils import tiled_copy_2d
-from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.copy_utils import tiled_copy_2d
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.cute_dsl_utils import (
     assume_tensor_aligned,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import pack_gqa_layout
-from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import SingleTileScheduler, SingleTileVarlenScheduler, TileSchedulerArguments
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.pack_gqa import pack_gqa_layout
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import SingleTileScheduler, SingleTileVarlenScheduler, TileSchedulerArguments
 from quack.cute_dsl_utils import ParamsBase
-from sglang.kernels.ops.attention.flash_attn.cute.utils import get_batch_from_cu_tensor
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import get_batch_from_cu_tensor
 
 
 class ShearingBias:
