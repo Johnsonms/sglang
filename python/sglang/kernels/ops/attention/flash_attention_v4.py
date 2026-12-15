@@ -86,6 +86,23 @@ def _is_sm12x(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
 
 
+def interface_flash_attn_varlen_func(device: torch.device) -> Callable:
+    """FA4's public varlen function for callers outside this wrapper.
+
+    On SM12x it is the frozen copy's, which builds main's fa4_sm120 kernels; the synced
+    interface does not call them. Elsewhere it is the synced one.
+    """
+    if _is_sm12x(device):
+        from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+            flash_attn_varlen_func,
+        )
+    else:
+        from sglang.kernels.ops.attention.flash_attn.cute import (
+            flash_attn_varlen_func,
+        )
+    return flash_attn_varlen_func
+
+
 # The old sheared-bias kernel asserts a 128 x 128 tile (SM90: 96 < head_dim <= 128; SM100:
 # head_dim == head_dim_v), an extent that is a multiple of 128, and with packed GQA
 # (the default for a group above 1) a group that divides 128.

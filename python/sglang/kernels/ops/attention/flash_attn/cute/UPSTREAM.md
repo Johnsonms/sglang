@@ -153,8 +153,10 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
   copy's classes (the synced base classes no longer take its constructor arguments). This
   directory's interface does not call the bridge, so on SM12x every call of the wrapper
-  (`flash_attn_varlen_func`, `flash_attn_with_kvcache`) goes to the copy, and
-  `flash_attention_v4_sm120.py` calls the copy's forward: SM12x runs the `fa4_sm120` kernels as
+  (`flash_attn_varlen_func`, `flash_attn_with_kvcache`) goes to the copy,
+  `flash_attention_v4_sm120.py` calls the copy's forward, and the callers of the public varlen
+  function outside the wrapper (Inkling2 vision, the QSA fallback) take it from the wrapper's
+  `interface_flash_attn_varlen_func`, the copy's on SM12x: SM12x runs the `fa4_sm120` kernels as
   on main.
 
 ## Lines changed per copied file
