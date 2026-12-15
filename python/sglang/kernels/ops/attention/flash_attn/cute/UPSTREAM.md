@@ -97,6 +97,8 @@ pre-sheared) a positive multiple of 128; causal, no left window, or a window of 
 extent; `pack_gqa=False` or a GQA group that divides 128 (`pack_gqa` unset packs every group
 above 1).
 
+0. SM12x (major 12), any call: the copy, unchanged (also `flash_attn_with_kvcache`); the rules
+   below apply to the other architectures.
 1. Any of `sfq / sfk / sfv`: the call goes to the copy; `max_seqlen_q` must then be a host int
    (the copy does host arithmetic on it), and a CUDA tensor raises `ValueError`. A `rel_bias`
    goes with it as the sheared bias (main's route) when the sheared kernel takes it, except where
@@ -150,9 +152,10 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
   call, otherwise the standard kernel, which FA4 may run with packed GQA.
 - The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
   copy's classes (the synced base classes no longer take its constructor arguments). This
-  directory's interface does not call the bridge, so on SM12x a plain varlen call (one split,
-  no LSE, score_mod, mask, bias, page table or scales) goes to the copy, which serves it with
-  the `fa4_sm120` kernels as main does. Other SM12x calls reach the copy only with block scales.
+  directory's interface does not call the bridge, so on SM12x every call of the wrapper
+  (`flash_attn_varlen_func`, `flash_attn_with_kvcache`) goes to the copy, and
+  `flash_attention_v4_sm120.py` calls the copy's forward: SM12x runs the `fa4_sm120` kernels as
+  on main.
 
 ## Lines changed per copied file
 
