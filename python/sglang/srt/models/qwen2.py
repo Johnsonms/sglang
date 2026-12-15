@@ -48,6 +48,10 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+from sglang.srt.layers.quantization.quack_nvfp4_gated import (
+    can_run_quack_nvfp4_gated,
+    quack_nvfp4_gated,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
@@ -113,6 +117,9 @@ class Qwen2MLP(nn.Module):
         self._enable_silu_fp4_quant_fusion = False
         self._masked_m_cache: dict = {}
         self._down_input_scale_inv_1d = None
+        # Set by maybe_enable_quack_nvfp4_gated; None keeps today's path.
+        self._quack_nvfp4_gated_min_tokens = None
+        self._quack_nvfp4_gated_weight = None
 
     def forward(
         self,
@@ -124,6 +131,8 @@ class Qwen2MLP(nn.Module):
 
         if self.dual_gemm.can_run(x, self.gate_up_proj):
             x = self.dual_gemm(x, self.gate_up_proj)
+        elif can_run_quack_nvfp4_gated(self, x, forward_batch):
+            x = quack_nvfp4_gated(self, x)
         else:
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):

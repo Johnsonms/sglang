@@ -28,6 +28,9 @@ from sglang.srt.layers.quantization.fp8_activation import (
     aiter_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
 )
+from sglang.srt.layers.quantization.quack_nvfp4_gated import (
+    maybe_enable_quack_nvfp4_gated,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -586,6 +589,7 @@ class Qwen3DecoderLayer(nn.Module):
             reduce_results=False,
         )
         maybe_enable_silu_fp4_quant_fusion(self.mlp)
+        maybe_enable_quack_nvfp4_gated(self.mlp)
 
         norm_kwargs = (
             dict(

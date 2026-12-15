@@ -1884,6 +1884,10 @@ class Envs:
     # SM120: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
     # DualGemm, for MLPs built on LlamaMLP or Qwen2MLP.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
+    # SM100 NVFP4 dense MLP: gate_up + SwiGLU + down_proj input quant in one QuACK GEMM,
+    # for extend batches of at least MIN_TOKENS tokens (measured crossover 32-128).
+    SGLANG_USE_QUACK_NVFP4_GATED_GEMM = EnvBool(False)
+    SGLANG_QUACK_NVFP4_GATED_GEMM_MIN_TOKENS = EnvInt(128)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 
