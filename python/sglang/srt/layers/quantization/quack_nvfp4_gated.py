@@ -6,7 +6,7 @@ and hands ``(fp4, scale)`` to ``down_proj``. Here one QuACK ``gemm_act`` applies
 the fp32 accumulator and writes the NVFP4 down_proj input and its scales in the epilogue.
 
 The only extra memory is a copy of the gate_up weight scales in the row order that
-``concat_layout=("B",)`` needs (N*K/16 bytes per layer), built once on first use.
+``concat_layout=("B",)`` needs (N*K/16 bytes per layer), built at weight load time.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Tuple
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_utils.forward_batch import peek_forward_batch
 from sglang.srt.runtime_context import get_forward
 
 
@@ -43,22 +44,46 @@ def maybe_enable_quack_nvfp4_gated(mlp: torch.nn.Module) -> None:
         return
     if get_device_capability()[0] != 10:
         return
+    # concat_layout=("B",) interleaves gate/up in 128-row blocks.
+    if mlp.gate_up_proj.output_size_per_partition % 256 != 0:
+        return
     mlp._quack_nvfp4_gated_min_tokens = (
         envs.SGLANG_QUACK_NVFP4_GATED_GEMM_MIN_TOKENS.get()
     )
+    # Read by ModelOptFp4LinearMethod.process_weights_after_loading.
+    mlp.gate_up_proj._interleave_for_quack_gated = True
 
 
-def can_run_quack_nvfp4_gated(mlp: torch.nn.Module, x: torch.Tensor, forward_batch) -> bool:
+def build_quack_gated_weight_scale(layer: torch.nn.Module) -> torch.Tensor:
+    """gate_up scales re-ordered for ``concat_layout=("B",)``, as (n/128, k/64, 32, 4, 4)."""
+    from quack.blockscaled import interleave_gated_scale
+
+    n, k_bytes = layer.weight.shape
+    sf = layer.weight_scale_interleaved.view(torch.uint8).reshape(n // 128, -1, 32, 4, 4)
+    return interleave_gated_scale(sf, n, 2 * k_bytes // 16)
+
+
+def _is_prefill_forward() -> bool:
+    # Same mechanism as DualGemm's QuACK prefill gate: the prefill graph runner publishes
+    # its batch around capture and replay, so capture records this path; decode capture
+    # publishes none and records today's path.
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    forward_batch = peek_forward_batch() or get_forward().forward_batch
+    if forward_batch is None:
+        return False
+    # DP attention may relabel a padded decode batch as extend; those rows are decode.
+    return forward_batch.logical_forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+
+
+def can_run_quack_nvfp4_gated(mlp: torch.nn.Module, x: torch.Tensor) -> bool:
     if mlp._quack_nvfp4_gated_min_tokens is None:
         return False
-    if forward_batch is None or x.dim() != 2 or x.dtype != torch.bfloat16:
+    if x.dim() != 2 or x.dtype != torch.bfloat16:
         return False
     if x.shape[0] < mlp._quack_nvfp4_gated_min_tokens:
         return False
-    mode = forward_batch.forward_mode
-    if not (mode.is_extend() or mode.is_mixed()):
-        return False
-    if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or not _is_prefill_forward():
         return False
     gate_up = mlp.gate_up_proj
     return (
@@ -66,27 +91,19 @@ def can_run_quack_nvfp4_gated(mlp: torch.nn.Module, x: torch.Tensor, forward_bat
         and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
         and gate_up.weights_padding_cols == 0
         and gate_up.output_size_per_partition == gate_up.weight.shape[0]
-        # concat_layout=("B",) interleaves gate/up in 128-row blocks.
-        and gate_up.weight.shape[0] % 256 == 0
     )
 
 
 def _weight_operand(mlp: torch.nn.Module):
-    # Final only after weight loading, hence lazy.
-    if mlp._quack_nvfp4_gated_weight is None:
-        from quack.blockscaled import interleave_gated_scale
-        from quack.blockscaled.operand import BlockScaledOperand
+    # Views only: weight and weight_scale_quack_gated are final after weight loading.
+    from quack.blockscaled.operand import BlockScaledOperand
 
-        gate_up = mlp.gate_up_proj
-        n, k_bytes = gate_up.weight.shape
-        sf = gate_up.weight_scale_interleaved.view(torch.uint8)
-        sf = sf.reshape(n // 128, -1, 32, 4, 4)
-        mlp._quack_nvfp4_gated_weight = BlockScaledOperand.from_parts(
-            gate_up.weight.view(torch.float4_e2m1fn_x2),
-            interleave_gated_scale(sf, n, 2 * k_bytes // 16),
-            "nvfp4",
-        ).mT
-    return mlp._quack_nvfp4_gated_weight
+    gate_up = mlp.gate_up_proj
+    return BlockScaledOperand.from_parts(
+        gate_up.weight.view(torch.float4_e2m1fn_x2),
+        gate_up.weight_scale_quack_gated,
+        "nvfp4",
+    ).mT
 
 
 def quack_nvfp4_gated(

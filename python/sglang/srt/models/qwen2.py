@@ -119,7 +119,6 @@ class Qwen2MLP(nn.Module):
         self._down_input_scale_inv_1d = None
         # Set by maybe_enable_quack_nvfp4_gated; None keeps today's path.
         self._quack_nvfp4_gated_min_tokens = None
-        self._quack_nvfp4_gated_weight = None
 
     def forward(
         self,
@@ -131,7 +130,7 @@ class Qwen2MLP(nn.Module):
 
         if self.dual_gemm.can_run(x, self.gate_up_proj):
             x = self.dual_gemm(x, self.gate_up_proj)
-        elif can_run_quack_nvfp4_gated(self, x, forward_batch):
+        elif can_run_quack_nvfp4_gated(self, x):
             x = quack_nvfp4_gated(self, x)
         else:
             gate_up, _ = self.gate_up_proj(x)

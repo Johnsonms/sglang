@@ -2238,6 +2238,13 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
             layer, "weight_scale", "weight_scale_interleaved", padded_scales
         )
 
+        if getattr(layer, "_interleave_for_quack_gated", False):
+            from sglang.srt.layers.quantization.quack_nvfp4_gated import (
+                build_quack_gated_weight_scale,
+            )
+
+            layer.weight_scale_quack_gated = build_quack_gated_weight_scale(layer)
+
         if getattr(layer, "_interleave_for_swiglu_fusion", False):
             from sglang.kernels.ops.gemm.nvfp4_gemm_swiglu_nvfp4_quant import (
                 interleave_linear_and_gate,
