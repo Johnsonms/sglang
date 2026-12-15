@@ -18,6 +18,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_utils.forward_batch import peek_forward_batch
 from sglang.srt.runtime_context import get_forward
+from sglang.srt.utils import print_info_once
 
 
 def maybe_enable_quack_nvfp4_gated(mlp: torch.nn.Module) -> None:
@@ -52,6 +53,10 @@ def maybe_enable_quack_nvfp4_gated(mlp: torch.nn.Module) -> None:
     )
     # Read by ModelOptFp4LinearMethod.process_weights_after_loading.
     mlp.gate_up_proj._interleave_for_quack_gated = True
+    print_info_once(
+        "Enabled QuACK NVFP4 gated GEMM for dense MLP prefill, "
+        f"min_tokens={mlp._quack_nvfp4_gated_min_tokens}."
+    )
 
 
 def build_quack_gated_weight_scale(layer: torch.nn.Module) -> torch.Tensor:
