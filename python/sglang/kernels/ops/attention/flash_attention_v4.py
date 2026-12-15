@@ -20,6 +20,10 @@ except Exception as _e:  # pragma: no cover
     _flash_attn_import_error = _e
 else:
     _flash_attn_import_error = None
+    from sglang.kernels.ops.attention import flash_attention_v4_host_cache
+    from sglang.kernels.ops.attention.flash_attn.cute import interface as _fa_interface
+
+    flash_attention_v4_host_cache.install(_fa_interface)
 
 
 def is_flash_attention_v4_available() -> bool:

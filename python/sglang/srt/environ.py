@@ -1870,6 +1870,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Escape hatch: the FA4 wrapper's memo of the synced interface's per-call config
+    # selection (flash_attention_v4_host_cache.py); read once at import.
+    SGLANG_DISABLE_FA4_HOST_CACHE = EnvBool(False)
     # Opt-in: the launcher reads a local checkpoint into the Linux page cache in the
     # background while the server imports and resolves arguments. Checkpoints over
     # half the free host memory are skipped, so it helps small models; measured on
