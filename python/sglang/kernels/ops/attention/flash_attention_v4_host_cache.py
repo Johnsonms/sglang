@@ -11,6 +11,7 @@ up per call. A miss runs the original function, so a hit returns what it would h
 from __future__ import annotations
 
 import dataclasses
+import dis
 import os
 from types import ModuleType
 
@@ -100,6 +101,43 @@ def make_cached_replace(*, replace):
     return cached_replace
 
 
+# Module globals of the vendored interface that _flash_attn_fwd must look up per call.
+_REBOUND_NAMES = ("_get_fwd_config", "replace")
+
+
+def check_interface(interface: ModuleType) -> None:
+    """Raise if a synced interface no longer has the names install() rebinds."""
+    problems = []
+    if not callable(interface.__dict__.get("_get_fwd_config")):
+        problems.append("it has no function _get_fwd_config")
+    if interface.__dict__.get("replace") is not dataclasses.replace:
+        problems.append("its module global replace is not dataclasses.replace")
+    fwd = interface.__dict__.get("_flash_attn_fwd")
+    if fwd is None:
+        problems.append("it has no function _flash_attn_fwd")
+    else:
+        # Global loads only: an attribute such as dataclasses.replace has the same name.
+        loads = {
+            ins.argval
+            for ins in dis.get_instructions(fwd)
+            if ins.opname == "LOAD_GLOBAL"
+        }
+        missing = [n for n in _REBOUND_NAMES if n not in loads]
+        if missing:
+            problems.append(f"_flash_attn_fwd no longer reads the globals {missing}")
+    if problems:
+        raise RuntimeError(
+            "The FA4 host cache cannot install on the vendored FA4 interface: "
+            + "; ".join(problems)
+            + ". Update flash_attention_v4_host_cache.py for the synced interface, "
+            "or set SGLANG_DISABLE_FA4_HOST_CACHE=1 to run without the cache."
+        )
+
+
+def is_installed() -> bool:
+    return _installed
+
+
 def install(interface: ModuleType) -> bool:
     """Rebind the interface's _get_fwd_config and replace once; return whether active."""
     global _installed
@@ -109,6 +147,7 @@ def install(interface: ModuleType) -> bool:
 
     if envs.SGLANG_DISABLE_FA4_HOST_CACHE.get():
         return False
+    check_interface(interface)
     from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
     from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
         is_batch_invariant,
